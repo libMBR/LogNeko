@@ -1,0 +1,2 @@
+#!/bin/sh
+PYTHONPATH=@APP@${PYTHONPATH:+:$PYTHONPATH} exec @PYTHON@ -P -m client.tui@CONFIG_ARGS@ "$@"

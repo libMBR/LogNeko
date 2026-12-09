@@ -1,0 +1,8 @@
+[Unit]
+Description=LogNeko: schedule EdgeOne collection
+
+[Timer]
+@EDGEONE_TIMER@
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,62 @@
+# LogNeko 配置
+
+[English](../configuration.md) | **简体中文**
+
+LogNeko 读取 TOML 配置与 JSON 凭据文件。位于 `config/config.toml`。凭据结构见 `config/*.example.json`。
+
+## 解析顺序
+
+配置按以下顺序解析。
+
+1. `--config PATH`
+2. `LOGNEKO_CONFIG`
+3. `/etc/logneko/config.toml`
+4. 内置配置
+
+选定的 TOML 覆盖层会递归合并到内置默认值之上，覆盖层中的数组会替换默认数组。选择依次通过 `--config`、环境、已安装配置，最后到默认值解析。显式路径无效会引发错误，加载在该处停止。安装程序会把选定的站点配置复制到所配置的配置目录。
+
+## 凭据文件
+
+将私有 JSON 文件保持为 0600 模式。在 TOML 中按路径引用每个 JSON 文件，并将机密值保留在该文件中。systemd 服务可通过 `LoadCredential` 接收凭据。可选的 CAM 辅助 JSON 支持云交付任务。
+
+内置配置、示例和测试输出仅包含保留的示例值。请将仓库配置文件与测试输出视为公开材料。
+
+## 分组
+
+- `paths` 状态与日志的文件系统位置
+- `nodes` 角色地址、主机名与源站地址
+- `archive` 归档存储与摘要设置
+- `client` 只读查看器默认值
+- `ssh` 主机验证与远程命令设置
+- `transfer` 暂存与批量传输设置
+- `cdn` 经典 CDN 打包设置与主机名验证
+- `receiver` 回环接收器设置
+- `smoke` HTTPS 主机与冒烟配置
+- `cloud_delivery` EdgeOne 交付与可选 CAM 辅助设置
+- `deployment` 安装路径与服务模板设置
+
+## 节点设置
+
+在 `nodes.<node>` 下，为每个已部署节点设置 `address`、`hostname` 和 `origin_addresses`。在 `smoke` 组中设置冒烟测试所用的 HTTPS 主机，并在 `deployment.nginx` 中设置证书路径。
+
+公开的 `config/config.toml` 提供了示例节点键 `collector`、`edge` 和 `origin`。站点 TOML 定义实际的节点键与主机名。在站点配置中，`archive.local_node` 和 `archive.edge_node` 标识两个接收节点。接收器与冒烟命令通过 `--profile` 接受已配置的节点键。
+
+## 角色
+
+在站点 TOML 中，`collector` 和 `edge-receiver` 解析为 `archive.local_node` 和 `archive.edge_node`。`exporter` 选择 `deployment.roles` 中唯一的仅导出角色。当存在多个仅导出角色时，使用 `--node` 选择已配置的节点。节点主机名位于 `nodes.<node>.hostname` 下。
+
+- `collector` 拥有归档，并可选运行本地接收器。
+- `edge-receiver` 接受已签名批次，并导出暂存与轮转日志。
+- `exporter` 通过受限 SSH 提供轮转日志。
+
+## 加载配置
+
+向入口点传递 `--config local/config.toml` 以使用显式覆盖层。为站点路径设置 `LOGNEKO_CONFIG`。已安装的服务使用所配置的配置目录，并在服务需要凭据时使用 `LoadCredential`。
+
+## 归档布局
+
+日志使用 UTC+08:00 的请求日期。EdgeOne 数据落在 `raw/teo/<registrable-domain>/daily/YYYY/MM/DD` 下，qcloud 数据落在 `raw/qcloud/<account-id>/YYYY/MM/DD` 下，站点 TOML `cdn.account_id` 保存数字账户 ID。重新分区会在报告中保留区域与 feed 元数据，为保留期留住接收时间戳，并将无日期输入单独存储。日期混合的经典 CDN 归档保留原始 gzip，与带日期的可搜索分片并存。
+
+## 私有材料
+
+工作区文件位于被 Git 忽略的 `local/` 目录下，已安装的站点配置位于所配置的配置目录下。私有凭据使用 `0600` 模式。通过文件系统权限保护备份，将 Git 忽略视为仓库提示。

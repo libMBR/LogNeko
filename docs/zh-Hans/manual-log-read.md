@@ -1,0 +1,125 @@
+# 手动检索日志
+
+[English](../manual-log-read.md) | **简体中文**
+
+## 打包数据查询
+
+日志的部分元数据（如日期、流量、请求状态）保留在 SQLite 数据库中，查询实际日志之前需要先查元数据的数据库。
+
+在归档主机执行以下命令获取报表：
+
+```bash
+STATE=${STATE:-/var/lib/logneko}
+DB="$STATE/traffic.sqlite3"
+sed -n '1,5p' "$STATE/reports/daily.csv"
+```
+
+若报表暂未生成，可以直接查询索引：
+
+```bash
+sqlite3 -readonly "$DB" \
+  "SELECT source, MIN(day), MAX(day) FROM daily GROUP BY source;"
+```
+
+有了日志域名、日期等信息，可以进一步缩小范围查询：
+
+```bash
+sqlite3 -readonly "$DB" \
+  "SELECT source, host, SUM(requests), SUM(sent_bytes), SUM(errors)
+     FROM daily
+    WHERE day='2026-01-02' AND host='www.example.net'
+    GROUP BY source, host;"
+```
+
+## 原始请求查询
+
+如果需要进一步查询原始数据，先取原始请求的实际存储位置：
+
+```sh
+sqlite3 -readonly "$DB" "SELECT path FROM edge_segment WHERE day='2026-01-02' ORDER BY path LIMIT 5;"
+```
+
+QCloud 分片在 `raw/qcloud/<UID>/YYYY/MM/DD`，同一日可能多份，用 `DISTINCT`：
+
+```sh
+sqlite3 -readonly "$DB" "SELECT DISTINCT path FROM qcloud_part WHERE day='2026-01-02' ORDER BY path LIMIT 5;"
+```
+
+`day` 固定使用北京时间（UTC+8）的请求发生日。`teo` 类型数据收件日可以晚于请求日。
+
+获取到文件路径后，以 gzip 格式解压并阅读内部内容即可。
+
+## 一键打开日志
+
+- teo: 修改命令的 `DAY`、`HOST` 并执行：
+
+```bash
+export STATE
+DAY=2026-01-02 HOST=www.example.net python3 - <<'PY'
+import gzip, json, os, sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+state, tz = Path(os.environ["STATE"]), timezone(timedelta(hours=8))
+uri = (state / "traffic.sqlite3").resolve().as_uri() + "?mode=ro"
+db = sqlite3.connect(uri, uri=True)
+host = os.environ["HOST"].strip().lower().split(":")[0].rstrip(".")
+day, n = os.environ["DAY"], 0
+for (path,) in db.execute("SELECT DISTINCT path FROM edge_segment WHERE day=? ORDER BY path", (day,)):
+    with gzip.open(state / path, "rt", encoding="utf-8") as f:
+        for line in f:
+            rec = json.loads(line)["record"]
+            if str(rec.get("RequestHost", "")).strip().lower().split(":")[0].rstrip(".") != host:
+                continue
+            ts = datetime.fromisoformat(rec["RequestTime"].replace("Z", "+00:00"))
+            if ts.utcoffset() is None or ts.astimezone(tz).date().isoformat() != day: continue
+            print(json.dumps({"time": ts.astimezone(tz).isoformat(), "requestId": rec.get("RequestID"),
+                              "status": rec.get("EdgeResponseStatusCode"), "method": rec.get("RequestMethod"),
+                              "url": rec.get("RequestUrl"),
+                              }, ensure_ascii=False))
+            n += 1
+            if n >= 5: raise SystemExit
+PY
+```
+
+- QCloud:
+
+```bash
+DAY=2026-01-02 HOST=www.example.net PYTHONPATH=src python3 - <<'PY'
+import os, json, gzip, sqlite3
+from pathlib import Path
+from shared.cdn import parse_line
+STATE, DAY, HOST = (os.environ[k] for k in ("STATE", "DAY", "HOST"))
+db = sqlite3.connect((Path(STATE) / "traffic.sqlite3").resolve().as_uri() + "?mode=ro", uri=True)
+paths = [r[0] for r in db.execute(
+    "SELECT DISTINCT path FROM qcloud_part WHERE day=?", (DAY,))]
+db.close()
+
+def top5():
+    found = 0
+    for path in paths:
+        full = Path(STATE) / path
+        with gzip.open(full, "rb") as f:
+            for line in f:
+                rec = parse_line(line, with_request=True)
+                if rec is None: continue
+                when, host, size, status, monitor, hit, method, uri = rec
+                if when.date().isoformat() != DAY or host != HOST: continue
+                print(json.dumps({"when": when.isoformat(), "host": host, "bytes": size,
+                                  "status": status, "method": method, "uri": uri},
+                                 ensure_ascii=False))
+                found += 1
+                if found == 5:
+                    return
+
+top5()
+PY
+```
+
+
+## Nginx 原始数据
+
+```sh
+sqlite3 -readonly "$DB" "SELECT stored_day, tag, path FROM batch WHERE source='nginx' AND path IS NOT NULL ORDER BY stored_day DESC, path LIMIT 5;"
+```
+
+输出依次为入库日、节点标签、相对路径。

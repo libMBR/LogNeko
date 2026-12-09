@@ -1,0 +1,18 @@
+@ROTATE_LOG_GLOB@ {
+	@ROTATE_FREQUENCY@
+	missingok
+	rotate @ROTATE_COUNT@
+	compress
+	delaycompress
+	notifempty
+	create 0640 @ROTATE_OWNER@ @ROTATE_GROUP@
+	sharedscripts
+	prerotate
+		if [ -d @ROTATE_PREROTATE@ ]; then \
+			run-parts @ROTATE_PREROTATE@; \
+		fi \
+	endscript
+	postrotate
+		invoke-rc.d @NGINX_SERVICE@ rotate >/dev/null 2>&1
+	endscript
+}

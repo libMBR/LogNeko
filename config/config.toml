@@ -1,0 +1,209 @@
+[paths]
+state = "/var/lib/logneko"
+nginx_logs = "/var/log/nginx"
+local_spool = "/var/spool/logneko-edgeone"
+config_dir = "/etc/logneko"
+app = "/opt/logneko"
+units = "/etc/systemd/system"
+receiver_spool = "/var/lib/logneko/spool"
+runtime = "/run/logneko"
+export_home = "/var/lib/logneko-export"
+launcher = "/usr/local/bin/logneko"
+
+[archive]
+retention_days = 440
+local_node = "collector"
+edge_node = "edge"
+rotation_min_age_seconds = 180
+
+[nodes.edge]
+address = "192.0.2.20"
+hostname = "archive-edge"
+origin_addresses = ["192.0.2.20", "203.0.113.20", "2001:db8::20"]
+nginx_profile = "CN"
+
+[nodes.origin]
+address = "192.0.2.30"
+hostname = "archive-export"
+origin_addresses = ["192.0.2.30"]
+nginx_profile = "Intl"
+
+[nodes.collector]
+address = "192.0.2.10"
+hostname = "archive-collector"
+origin_addresses = ["192.0.2.10"]
+nginx_profile = "Intl"
+
+[client]
+source = "merged"
+host = ""
+days = 7
+
+[ssh]
+export_user = "logneko-export"
+collector_key = "collector-key"
+collector_key_comment = "logneko-collector"
+known_hosts = "known_hosts"
+connect_timeout = 8
+server_alive_interval = 15
+server_alive_count_max = 2
+
+[transfer]
+first_request_timeout = 45
+export_timeout = 240
+receipt_timeout = 45
+child_exit_timeout = 15
+budget_seconds = 90
+attempts = 3
+
+[cdn]
+days = 7
+settle_hours = 48
+network_timeout = 30
+importer_timeout = 300
+credentials = "/etc/logneko/qcloud.json"
+account_id = ""
+
+[receiver]
+profile = "collector"
+
+[receiver.limits]
+max_compressed_bytes = 8388608
+max_uncompressed_bytes = 33554432
+spool_bytes = 134217728
+free_floor_bytes = 536870912
+request_timeout_seconds = 15
+clock_skew_seconds = 300
+memory_max = "256M"
+
+[receiver.edge]
+host = "127.0.0.1"
+port = 9449
+path = "/edgeone/access-log/post"
+spool_key = "receiver_spool"
+credentials = "/etc/logneko/edgeone.json"
+feeds = ["eo-mainland", "eo-overseas"]
+
+[receiver.collector]
+host = "127.0.0.1"
+port = 9449
+path = "/access_log/post"
+spool_key = "local_spool"
+credentials = "/etc/logneko/local-edgeone.json"
+feeds = ["local-mainland"]
+
+[smoke]
+profile = "edge"
+timeout_seconds = 8
+
+[smoke.edge]
+host = "ingest.example.com"
+address = "127.0.0.1"
+port = 443
+feed = "eo-mainland"
+allow_via_edge = true
+allow_address_override = false
+
+[smoke.collector]
+host = "archive.example.com"
+address = "2001:db8::10"
+port = 443
+feed = "local-mainland"
+allow_via_edge = false
+allow_address_override = true
+
+[cloud_delivery]
+zone = ""
+url = "https://ingest.example.com/edgeone/access-log/post"
+domains = ["www.example.com"]
+task_name = "logneko-mainland"
+fields = [
+    "RequestTime", "RequestID", "RequestHost", "RequestUA", "EdgeResponseStatusCode",
+    "EdgeResponseBytes", "EdgeCacheStatus", "RequestProtocol", "LogTime", "RequestMethod",
+    "RequestUrl", "RequestUrlQueryString", "OriginIP", "OriginResponseStatusCode", "EdgeEndTime",
+]
+origin_addresses = ["203.0.113.20", "2001:db8::20"]
+receiver_profile = "edge"
+feed = "eo-mainland"
+credentials = "/etc/logneko/teo-cam.json"
+region = ""
+area = "mainland"
+log_type = "l7-access-logs"
+task_type = "custom_endpoint"
+timeout_seconds = 8
+
+[deployment]
+python = "/usr/bin/python3"
+flock = "/usr/bin/flock"
+account_shell = "/bin/sh"
+collector_user = "logneko"
+log_group = "adm"
+collect_lock = "collect.lock"
+
+[deployment.nginx]
+log_format = "/etc/nginx/nginxconfig.io/logneko-log-format.conf"
+logrotate = "/etc/logrotate.d/nginx"
+logrotate_prerotate = "/etc/logrotate.d/httpd-prerotate"
+logrotate_frequency = "daily"
+logrotate_count = 28
+log_owner = "www-data"
+service = "nginx"
+edge_include = "/etc/nginx-profile/logneko-edge.conf"
+edge_certificate = "/etc/nginx/ssl/ingest.example.com.crt"
+edge_certificate_key = "/etc/nginx/ssl/ingest.example.com.key"
+request_rate = "10r/s"
+request_burst = 40
+connections = 12
+proxy_connect_timeout = "3s"
+proxy_read_timeout = "30s"
+
+[deployment.timers.nginx]
+OnCalendar = "hourly"
+Persistent = "true"
+
+[deployment.timers.edgeone]
+OnBootSec = "1min"
+OnUnitInactiveSec = "1min"
+AccuracySec = "5s"
+
+[deployment.timers.daily]
+OnCalendar = "*-*-* 00:10:00 Asia/Shanghai"
+Persistent = "true"
+AccuracySec = "1min"
+
+[deployment.timers.qcloud]
+OnCalendar = "*-*-* 04:30:00 Asia/Shanghai"
+Persistent = "yes"
+
+[deployment.service_timeouts]
+nginx = "5min"
+edgeone = "5min"
+daily = "15min"
+qcloud = "2h"
+
+[deployment.roles.edge]
+export = true
+collector = false
+receiver_user = "logneko-edge"
+units = ["logneko-receiver.service"]
+enable_units = []
+nginx = { "logneko.conf" = "/etc/nginx-profile/logneko-edge.conf", "logneko-edge-loader.conf" = "/etc/nginx/conf.d/logneko-edge-loader.conf" }
+
+[deployment.roles.origin]
+export = true
+collector = false
+units = []
+enable_units = []
+nginx = {}
+
+[deployment.roles.collector]
+export = false
+collector = true
+receiver_user = "logneko-local"
+units = [
+    "logneko-nginx.service", "logneko-nginx.timer", "logneko-edgeone.service", "logneko-edgeone.timer",
+    "logneko-daily.service", "logneko-daily.timer", "logneko-qcloud.service", "logneko-qcloud.timer",
+    "logneko-local-receiver.service",
+]
+enable_units = ["logneko-qcloud.timer"]
+nginx = { "logneko-edgeone-location.conf" = "/etc/nginx-profile/logneko-edgeone-location.conf" }

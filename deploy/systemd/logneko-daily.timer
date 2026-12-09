@@ -1,0 +1,8 @@
+[Unit]
+Description=LogNeko: schedule compaction
+
+[Timer]
+@DAILY_TIMER@
+
+[Install]
+WantedBy=timers.target

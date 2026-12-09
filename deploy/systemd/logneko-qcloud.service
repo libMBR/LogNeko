@@ -1,0 +1,28 @@
+[Unit]
+Description=LogNeko: archive settled Tencent CDN logs
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=@CDN_CREDENTIALS@
+
+[Service]
+Type=oneshot
+User=@COLLECTOR_USER@
+LoadCredential=@CDN_CREDENTIAL@
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+UMask=0077
+RuntimeDirectory=@RUNTIME_DIRECTORY@
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=@STATE@
+WorkingDirectory=@APP@
+ExecStart=@PYTHON_EXEC@ -m server.classic_cdn@CONFIG_ARGS@ --credentials %d/qcloud.json --collect-lock @COLLECT_LOCK@
+TimeoutStartSec=@QCLOUD_TIMEOUT@

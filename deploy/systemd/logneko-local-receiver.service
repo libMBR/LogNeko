@@ -1,0 +1,22 @@
+[Unit]
+Description=LogNeko: receive signed local EdgeOne batches
+After=network.target
+
+[Service]
+User=@RECEIVER_USER@
+Group=@RECEIVER_USER@
+LoadCredential=@RECEIVER_CREDENTIAL@
+WorkingDirectory=@APP@
+ExecStart=@PYTHON_EXEC@ -m server.receiver@CONFIG_ARGS@ --profile @ROLE@ --credentials %d/signer.json
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=@RECEIVER_SPOOL@
+InaccessiblePaths=@STATE@
+MemoryMax=@RECEIVER_MEMORY_MAX@
+UMask=0077
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

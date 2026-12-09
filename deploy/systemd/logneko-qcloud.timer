@@ -1,0 +1,8 @@
+[Unit]
+Description=LogNeko: schedule Tencent CDN collection
+
+[Timer]
+@QCLOUD_TIMER@
+
+[Install]
+WantedBy=timers.target

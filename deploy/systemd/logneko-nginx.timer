@@ -1,0 +1,8 @@
+[Unit]
+Description=LogNeko: schedule Nginx collection
+
+[Timer]
+@NGINX_TIMER@
+
+[Install]
+WantedBy=timers.target

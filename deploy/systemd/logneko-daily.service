@@ -1,0 +1,17 @@
+[Unit]
+Description=LogNeko: compact EdgeOne event-day archives
+
+[Service]
+Type=oneshot
+User=@COLLECTOR_USER@
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+RuntimeDirectory=@RUNTIME_DIRECTORY@
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=@STATE@
+WorkingDirectory=@APP@
+ExecStart=@FLOCK@ @COLLECT_LOCK@ @PYTHON@ -m server.collector@CONFIG_ARGS@ archive-teo
+TimeoutStartSec=@DAILY_TIMEOUT@

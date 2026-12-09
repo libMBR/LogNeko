@@ -1,0 +1,21 @@
+[Unit]
+Description=LogNeko: receive signed EdgeOne batches on loopback
+After=network.target
+
+[Service]
+User=@RECEIVER_USER@
+Group=@RECEIVER_USER@
+LoadCredential=@RECEIVER_CREDENTIAL@
+WorkingDirectory=@APP@
+ExecStart=@PYTHON_EXEC@ -m server.receiver@CONFIG_ARGS@ --profile @ROLE@ --credentials %d/signer.json
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+ReadWritePaths=@RECEIVER_SPOOL@
+MemoryMax=@RECEIVER_MEMORY_MAX@
+
+[Install]
+WantedBy=multi-user.target

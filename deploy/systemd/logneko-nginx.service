@@ -1,0 +1,20 @@
+[Unit]
+Description=LogNeko: archive rotated Nginx logs
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=@COLLECTOR_USER@
+SupplementaryGroups=@LOG_GROUP@
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+RuntimeDirectory=@RUNTIME_DIRECTORY@
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=@STATE@
+WorkingDirectory=@APP@
+ExecStart=@FLOCK@ @COLLECT_LOCK@ @PYTHON@ -m server.collector@CONFIG_ARGS@ collect nginx
+TimeoutStartSec=@NGINX_TIMEOUT@

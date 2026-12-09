@@ -1,0 +1,7 @@
+{
+  "secret_id": "",
+  "secret_key": "",
+  "token": null,
+  "endpoint": "china",
+  "domains": [{"domain": "example.com", "areas": ["mainland"]}]
+}

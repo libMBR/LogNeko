@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+checker=$(git show :scripts/check.py)
+for interpreter in python3 python; do
+    if command -v "$interpreter" >/dev/null 2>&1 &&
+       "$interpreter" -c 'import sys; sys.exit(sys.version_info < (3, 13))' >/dev/null 2>&1; then
+        exec "$interpreter" -I -c "$checker"
+    fi
+done
+printf '%s\n' 'Python 3.13 or newer is required for the pre-commit hook.' >&2
+exit 1
