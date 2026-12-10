@@ -12,6 +12,7 @@
 - Nginx
 - logrotate
 - util-linux 提供的 flock
+- 采集器和查询所用的 Python 环境都需要 `zstandard`，可从 `requirements.txt` 安装，或使用 Debian 的 `python3-zstandard` 软件包
 
 ## 准备配置
 
@@ -101,6 +102,6 @@ PYTHONPATH=src python3 -m server.smoke --config local/config.toml
 
 维护从 SQLite 备份开始，该备份通过 SQLite 的备份设施包含 WAL 内容，外加原始路径和应用程序。停止或暂停采集器，或持有采集器锁。使用 `PYTHONPATH=src python3 -m server.collector --config local/config.toml repartition-archives --dry-run` 预览，然后在不带 `--dry-run` 的情况下运行相同命令，验证输出，并恢复采集。
 
-## 现有安装
+## 更新已有安装
 
-使用能处理 WAL 的在线备份方式备份 SQLite 数据库，并备份原始日志文件、待处理的暂存队列、站点配置、凭据和用于校验的 SSH 主机密钥记录。停止现有定时器并等待正在运行的采集器完成。在停止接收器之前暂停投递，并保留任何排队批次。核对复制或移动的文件、配置路径和账户所有权。移除已被替代的 Nginx include，并使用 `nginx -t` 验证配置。验证后启用 `logneko-*` 单元，每份归档只运行一个采集器。状态文件名和持久化日志格式标识符保持兼容。在启用服务之前迁移现有文件和凭据。
+备份、安装、归档迁移、验收和回滚步骤见[更新指南](update.md)。

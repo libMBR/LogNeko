@@ -12,6 +12,7 @@ Deploy LogNeko on Linux through the provided systemd units, using a staged rollo
 - Nginx
 - logrotate
 - flock from util-linux
+- `zstandard` in the collector and query Python environments, installed from `requirements.txt` or the Debian package `python3-zstandard`
 
 ## Prepare configuration
 
@@ -101,6 +102,6 @@ PYTHONPATH=src python3 -m server.smoke --config local/config.toml
 
 Maintenance starts from a SQLite backup that includes WAL content through SQLite's backup facility, plus the raw paths and the application. Stop or pause collectors, or hold the collector lock. Preview with `PYTHONPATH=src python3 -m server.collector --config local/config.toml repartition-archives --dry-run`, then run the same command without `--dry-run`, verify the output, and resume collection.
 
-## Existing installations
+## Updating an existing installation
 
-Back up the SQLite database with a WAL-aware online backup, raw log files, pending spools, site configuration, credentials, and SSH host pins. Stop existing timers and wait for active collectors to finish. Pause delivery before stopping receivers and preserve any queued batches. Verify copied or moved files, configured paths, and account ownership. Remove superseded Nginx includes and validate with `nginx -t`. Enable the `logneko-*` units after verification, with one active collector for each archive. State filenames and persisted log format identifiers remain compatible. Migrate existing files and credentials before enabling the services.
+Follow the [update guide](update.md) for backup, installation, archive migration, verification, and rollback.

@@ -153,6 +153,7 @@ def migrate_layout(db, state, *, dry_run=False, include_segments=True, include_q
     propagate and can be retried using the durable cleanup intents.
     """
     from shared.archive import archive_gc
+    from shared.storage import is_packed, read_archive
 
     state = Path(state).resolve()
     report = dict(files=0, source_files=0, target_files=0, bytes=0, moved=0, missing=0, errors=0)
@@ -169,6 +170,9 @@ def migrate_layout(db, state, *, dry_run=False, include_segments=True, include_q
         report['files'] += 1
         current = old
         try:
+            if source == 'qcloud' and is_packed(db, old):
+                read_archive(state, old, raw_hash=digest, db=db)
+                continue
             parts = old.split('/') if isinstance(old, str) else []
             if table == 'edge_segment':
                 index = parts[2] if len(parts) == 8 and parts[:2] == ['raw', 'teo'] else tag

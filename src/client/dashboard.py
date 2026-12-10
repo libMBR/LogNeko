@@ -3,7 +3,6 @@
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime
-import gzip
 import hashlib
 import heapq
 import ipaddress
@@ -14,6 +13,7 @@ from urllib.parse import quote, urlsplit
 
 import shared.cdn as classic_cdn
 import shared.archive as traffic
+from shared.storage import archive_mtime_ns, open_archive
 from client.panel import daily_traffic_columns
 
 _SECOND_TOKEN = re.compile(rb'[ \t]*[^ \t\r\n]+[ \t]+([^ \t\r\n]+)')
@@ -229,12 +229,11 @@ def _request(source, tag, item, first, last):
 
 def _archive_records(state, source, digest, path, *, with_envelope=False):
     """Yield parsed archive objects while enforcing the shared decompression cap."""
-    file_path = Path(state) / path
     if source == 'teo':
         if traffic.EDGE_DAY_NAME.fullmatch(Path(path).name):
             content_hash = hashlib.sha256()
             total = 0
-            with gzip.open(file_path, 'rb') as stream:
+            with open_archive(state, path) as stream:
                 while True:
                     line = stream.readline(traffic.MAX_LOG - total + 1)
                     if not line:
@@ -249,7 +248,7 @@ def _archive_records(state, source, digest, path, *, with_envelope=False):
             if content_hash.hexdigest() != expected:
                 raise ValueError('EdgeOne day archive SHA-256 mismatch')
             return
-        with gzip.open(file_path, 'rb') as stream:
+        with open_archive(state, path) as stream:
             raw = stream.read(traffic.MAX_LOG + 1)
         if len(raw) > traffic.MAX_LOG:
             raise ValueError('Archive exceeds the size limit')
@@ -260,7 +259,7 @@ def _archive_records(state, source, digest, path, *, with_envelope=False):
 
     content_hash = hashlib.sha256()
     total = 0
-    with gzip.open(file_path, 'rb') as stream:
+    with open_archive(state, path) as stream:
         while True:
             line = stream.readline(traffic.MAX_LOG - total + 1)
             if not line:
@@ -310,7 +309,7 @@ def recent_requests(db, state, dates, limit=6, *, progress=None):
                 yield None
             source, tag, digest, _, path = units[index]
             try:
-                modified = (state / path).stat().st_mtime_ns
+                modified = archive_mtime_ns(state, path)
             except (OSError, TypeError, ValueError):
                 progress.files += 1
                 progress.failures += 1

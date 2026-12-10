@@ -39,7 +39,7 @@ If you need to query the raw data further, first get the actual storage location
 sqlite3 -readonly "$DB" "SELECT path FROM edge_segment WHERE day='2026-01-02' ORDER BY path LIMIT 5;"
 ```
 
-QCloud shards are in `raw/qcloud/<UID>/YYYY/MM/DD`, and there may be several for the same day; use `DISTINCT`:
+Use `DISTINCT` to list qcloud locators for the request day:
 
 ```sh
 sqlite3 -readonly "$DB" "SELECT DISTINCT path FROM qcloud_part WHERE day='2026-01-02' ORDER BY path LIMIT 5;"
@@ -47,7 +47,7 @@ sqlite3 -readonly "$DB" "SELECT DISTINCT path FROM qcloud_part WHERE day='2026-0
 
 `day` always uses the request occurrence date in Beijing time (UTC+8). The receipt date of `teo` type data may be later than the request date.
 
-After obtaining the file path, just decompress it in gzip format and read the contents inside.
+EdgeOne files use gzip. `qcloud_part.path` is a logical locator. Use `shared.storage.open_archive` to follow its SQLite index to the compressed data as shown below.
 
 ## Opening Logs with One Click
 
@@ -85,9 +85,10 @@ PY
 
 ```bash
 DAY=2026-01-02 HOST=www.example.net PYTHONPATH=src python3 - <<'PY'
-import os, json, gzip, sqlite3
+import os, json, sqlite3
 from pathlib import Path
 from shared.cdn import parse_line
+from shared.storage import open_archive
 STATE, DAY, HOST = (os.environ[k] for k in ("STATE", "DAY", "HOST"))
 db = sqlite3.connect((Path(STATE) / "traffic.sqlite3").resolve().as_uri() + "?mode=ro", uri=True)
 paths = [r[0] for r in db.execute(
@@ -97,8 +98,7 @@ db.close()
 def top5():
     found = 0
     for path in paths:
-        full = Path(STATE) / path
-        with gzip.open(full, "rb") as f:
+        with open_archive(Path(STATE), path) as f:
             for line in f:
                 rec = parse_line(line, with_request=True)
                 if rec is None: continue

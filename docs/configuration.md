@@ -55,7 +55,9 @@ Pass `--config local/config.toml` to an entry point for an explicit overlay. Set
 
 ## Archive layout
 
-Logs use request dates in UTC+08:00. EdgeOne data lands under `raw/teo/<registrable-domain>/daily/YYYY/MM/DD`, qcloud data under `raw/qcloud/<account-id>/YYYY/MM/DD`, and site TOML `cdn.account_id` holds the numeric account ID. Repartitioning preserves area and feed metadata in reports, retains receipt timestamps for retention, and stores undated input separately. Classic CDN archives with mixed dates keep the original gzip alongside dated searchable slices.
+Logs use request dates in UTC+08:00. EdgeOne data lands under `raw/teo/<registrable-domain>/daily/YYYY/MM/DD`. The site setting `cdn.account_id` holds the numeric Tencent CDN account ID. Receipt dates determine retention.
+
+Compacted qcloud raw text is stored as Zstandard frames under `raw/qcloud/<account-id>/<full-host>/YYYY/MM/DD`. `cdn.block_bytes` defaults to `4194304` and `cdn.zstd_level` to `9`. Each block contains data from a single receipt day. An unassigned host or date component is written as `_unassigned`. SQLite maps each original receipt and dated view to its byte spans for queries and recounts.
 
 ## Private material
 

@@ -17,5 +17,7 @@ python scripts/check.py
 ## Documentation
 
 - [Deployment](docs/deployment.md)
+- [Update an existing installation](docs/update.md)
 - [Configuration](docs/configuration.md)
 - [Manual log read](docs/manual-log-read.md)
+- [Changelog](CHANGELOG.md)

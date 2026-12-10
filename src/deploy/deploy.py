@@ -195,6 +195,8 @@ def main():
         print(f'{args.role}: {expected}')
     elif socket.gethostname().partition('.')[0].lower() != expected.lower():
         parser.error(f'{args.role} requires host {expected}')
+    if role['collector'] and not args.dry_run:
+        subprocess.run([deploy['python'], '-c', 'import zstandard'], check=True)
     if args.known_hosts and not role['collector']:
         parser.error('--known-hosts requires a collector role')
     if args.known_hosts and not args.known_hosts.is_file():

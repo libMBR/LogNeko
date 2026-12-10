@@ -15,12 +15,13 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from shared.layout import edge_segment_path, raw_batch_path, unclassified_path
-from shared.domains import archive_domain
-from shared.qcloud_parts import init_qcloud_parts, partition_qcloud
 from shared.config import get_config
+from shared.domains import archive_domain
+from shared.layout import edge_segment_path, raw_batch_path, unclassified_path
+from shared.qcloud_blocks import prune_storage
+from shared.qcloud_parts import init_qcloud_parts, partition_qcloud
+from shared.storage import MAX_LOG, init_storage, is_packed, read_archive
 CST = timezone(timedelta(hours=8))
-MAX_LOG = 128 * 1024 ** 2
 
 
 def retention_days():
@@ -362,6 +363,7 @@ def database(state, *, initialize_errors=True, initialize_bytes=True):
         CREATE TABLE IF NOT EXISTS archive_gc (path TEXT PRIMARY KEY) WITHOUT ROWID;
     ''')
     init_qcloud_parts(db)
+    init_storage(db)
     migrate_errors = initialize_errors and _error_policy_version(db) != ERROR_POLICY_VERSION
     migrate_bytes = initialize_bytes and not _has_byte_accounting(db)
     if migrate_errors or migrate_bytes:
@@ -539,18 +541,10 @@ def ingest(db, state, source, tag, data, expected=None, *, account_id=None):
     return True
 
 
-def _recount_raw(state, path, compressed_hash, raw_hash, size):
+def _recount_raw(state, path, compressed_hash, raw_hash, size, *, db=None):
     try:
-        if not 0 <= size <= MAX_LOG:
-            raise ValueError('compressed archive exceeds limit')
-        with (state / path).open('rb') as stream:
-            data = stream.read(size + 1)
-        if len(data) != size or hashlib.sha256(data).hexdigest() != compressed_hash:
-            raise ValueError('compressed archive size or SHA-256 mismatch')
-        raw = unpack(data)
-        if hashlib.sha256(raw).hexdigest() != raw_hash:
-            raise ValueError('archive SHA-256 mismatch')
-        return raw
+        return read_archive(state, path, raw_hash=raw_hash, compressed_hash=compressed_hash,
+                            compressed_size=size, db=db)
     except (OSError, EOFError, ValueError, zlib.error) as exc:
         raise ValueError(f'Cannot recount archive {path}: {exc}') from exc
 
@@ -560,7 +554,7 @@ def _recount_batch_rows(db, state, observe, stats, pending=None, *, record_label
         FROM batch WHERE source IN ('nginx','qcloud') AND path IS NOT NULL''')
     for source, tag, digest, stored, path, compressed, size, accepted, rejected in batches:
         receipt = datetime.fromisoformat(stored).date()
-        raw = _recount_raw(state, path, compressed, digest, size)
+        raw = _recount_raw(state, path, compressed, digest, size, db=db)
         parser = nginx_rows if source == 'nginx' else cdn_rows
         valid = invalid = 0
         with_size = source == 'nginx' and pending is not None and (source, tag, digest) in pending
@@ -680,7 +674,7 @@ def _recount_edgeone(db, state, keys, add, stats, pending=None, *, labels=None):
         batch = tag, digest
         receipts[batch] = (datetime.fromisoformat(stored).date(), accepted)
         original.add(batch)
-        raw = _recount_raw(state, path, compressed, digest, size)
+        raw = _recount_raw(state, path, compressed, digest, size, db=db)
         for index, item in enumerate(edge_objects(raw)):
             observe(batch, index, item)
         del raw
@@ -707,7 +701,7 @@ def _recount_edgeone(db, state, keys, add, stats, pending=None, *, labels=None):
                 packed[batch] = [count, count + unclassified, bytearray((count + unclassified + 7) // 8)]
         if Path(path).name != f'{stored}--{digest}.jsonl.gz' or not HASH.fullmatch(digest):
             raise ValueError(f'Invalid EdgeOne day archive name: {path}')
-        raw = _recount_raw(state, path, compressed, digest, size)
+        raw = _recount_raw(state, path, compressed, digest, size, db=db)
         if len(raw) != raw_size:
             raise ValueError(f'Invalid EdgeOne raw size in {path}')
         count, seen_members = 0, set()
@@ -1001,6 +995,12 @@ def archive_gc(db, state):
 
 
 def _archive_referenced(db, relative):
+    if relative.startswith('raw/qcloud/'):
+        if relative.endswith('.zst'):
+            return (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qcloud_block'").fetchone()
+                    and db.execute('SELECT 1 FROM qcloud_block WHERE path=?', (relative,)).fetchone()) is not None
+        if is_packed(db, relative):
+            return False
     sql = 'SELECT 1 FROM batch WHERE path=? UNION ALL SELECT 1 FROM edge_segment WHERE path=?'
     args = (relative, relative)
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qcloud_part'").fetchone():
@@ -1157,6 +1157,7 @@ def prune(db, state):
             db.execute('DELETE FROM edge_member WHERE tag=? AND segment_hash=?', (tag, digest))
             db.execute('DELETE FROM edge_segment WHERE tag=? AND hash=?', (tag, digest))
         db.execute('DELETE FROM edge_seen WHERE day<?', (cutoff,))
+        prune_storage(db)
     archive_gc(db, state)
 
 

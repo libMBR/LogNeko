@@ -103,6 +103,10 @@ def load_config(path=None):
             raise ValueError(f'Invalid config value for archive.{key}. Expected a configured node.')
     if config['cdn']['days'] > 30:
         raise ValueError('Invalid config value for cdn.days. Expected an integer from 1 to 30.')
+    if not 1 <= config['cdn']['block_bytes'] <= 4 * 1024 ** 2:
+        raise ValueError('Invalid config value for cdn.block_bytes. Expected 1 through 4194304 bytes.')
+    if not 1 <= config['cdn']['zstd_level'] <= 22:
+        raise ValueError('Invalid config value for cdn.zstd_level. Expected 1 through 22.')
     for profile, settings in config['receiver'].items():
         if profile in ('profile', 'limits'):
             continue

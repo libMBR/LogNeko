@@ -107,6 +107,7 @@ def migrate_qcloud(db, state, account_id, *, dry_run=False):
     """
     from shared.archive import _stage_edge_archive, archive_gc
     from shared.layout import _safe_archive
+    from shared.storage import is_packed, read_archive
 
     _account(account_id)
     if db.in_transaction:
@@ -120,6 +121,15 @@ def migrate_qcloud(db, state, account_id, *, dry_run=False):
         WHERE source='qcloud' AND path IS NOT NULL ORDER BY tag,hash''').fetchall()
     for tag, digest, old, compressed_hash, size in batches:
         report['files'] += 1
+        if is_packed(db, old):
+            try:
+                read_archive(state, old, raw_hash=digest, db=db)
+                report['parts'] += db.execute('SELECT count(*) FROM qcloud_part WHERE tag=? AND batch_hash=?',
+                                              (tag, digest)).fetchone()[0]
+            except (OSError, ValueError) as exc:
+                report['errors'] += 1
+                report.setdefault('first_issue', dict(path=old, reason=str(exc)))
+            continue
         try:
             raw, data = _read_original(state, old, compressed_hash, digest, size)
             original, parts, original_data = partition_qcloud(state, account_id, digest, raw, data, tag=tag)

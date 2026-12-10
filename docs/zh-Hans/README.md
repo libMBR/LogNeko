@@ -17,5 +17,7 @@ python scripts/check.py
 ## 文档
 
 - [部署](deployment.md)
+- [更新已有安装](update.md)
 - [配置](configuration.md)
 - [手动读取日志](manual-log-read.md)
+- [更新日志](../../CHANGELOG.md)

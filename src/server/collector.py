@@ -21,6 +21,7 @@ from shared.archive import (MAX_LOG, archive_edgeone, backfill_rankings, databas
                             recount_bytes, recount_errors, rename_sources, report, unpack)
 from shared.config import configure, get_config
 from shared.edge_migration import migrate_edge_segments
+from shared.qcloud_blocks import compact_qcloud
 from shared.qcloud_parts import init_qcloud_parts, migrate_qcloud
 from shared.layout import migrate_layout
 
@@ -216,6 +217,15 @@ def collect(db, state, logs, mode):
         raise SystemExit(1)
 
 
+def pack_qcloud(db, state, config, *, dry_run=False):
+    cdn = config['cdn']
+    result = compact_qcloud(db, state, cdn['account_id'], block_bytes=cdn['block_bytes'],
+                            level=cdn['zstd_level'], dry_run=dry_run)
+    print(json.dumps(result, sort_keys=True), flush=True)
+    if result['missing'] or result['errors']:
+        raise SystemExit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, help='Path to the site TOML file that overlays bundled defaults.')
@@ -227,6 +237,8 @@ def main():
     commands.add_parser('import-qcloud').add_argument('area', choices=('mainland', 'overseas'))
     commands.add_parser('report')
     commands.add_parser('archive-teo')
+    commands.add_parser('archive-daily')
+    commands.add_parser('compact-qcloud').add_argument('--dry-run', action='store_true')
     commands.add_parser('recount-errors').add_argument('--dry-run', action='store_true')
     commands.add_parser('recount-bytes').add_argument('--dry-run', action='store_true')
     commands.add_parser('layout-archives').add_argument('--dry-run', action='store_true')
@@ -255,6 +267,12 @@ def main():
         print(json.dumps(result, sort_keys=True), flush=True)
         if result['missing'] or result['errors']:
             raise SystemExit(1)
+        return
+    if args.command == 'compact-qcloud':
+        uri = (args.state.resolve() / 'traffic.sqlite3').as_uri()
+        mode = 'ro' if args.dry_run else 'rw'
+        with closing(sqlite3.connect(f'{uri}?mode={mode}', uri=True, timeout=60)) as db:
+            pack_qcloud(db, args.state, config, dry_run=args.dry_run)
         return
     if args.command == 'repartition-archives':
         uri = (args.state.resolve() / 'traffic.sqlite3').as_uri()
@@ -290,9 +308,11 @@ def main():
             if len(data) > MAX_LOG:
                 raise ValueError('compressed file exceeds limit')
             ingest(db, args.state, 'qcloud', args.area, data)
-        elif args.command == 'archive-teo':
+        elif args.command in ('archive-teo', 'archive-daily'):
             prune(db, args.state)
             print(json.dumps(archive_edgeone(db, args.state), sort_keys=True), flush=True)
+            if args.command == 'archive-daily' and config['cdn']['account_id']:
+                pack_qcloud(db, args.state, config)
             report(db, args.state)
         elif args.command == 'recount-errors':
             print(json.dumps(recount_errors(db, args.state, dry_run=args.dry_run), sort_keys=True), flush=True)

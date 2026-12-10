@@ -39,7 +39,7 @@ sqlite3 -readonly "$DB" \
 sqlite3 -readonly "$DB" "SELECT path FROM edge_segment WHERE day='2026-01-02' ORDER BY path LIMIT 5;"
 ```
 
-QCloud 分片在 `raw/qcloud/<UID>/YYYY/MM/DD`，同一日可能多份，用 `DISTINCT`：
+使用 `DISTINCT` 列出请求日对应的 qcloud 定位符：
 
 ```sh
 sqlite3 -readonly "$DB" "SELECT DISTINCT path FROM qcloud_part WHERE day='2026-01-02' ORDER BY path LIMIT 5;"
@@ -47,7 +47,7 @@ sqlite3 -readonly "$DB" "SELECT DISTINCT path FROM qcloud_part WHERE day='2026-0
 
 `day` 固定使用北京时间（UTC+8）的请求发生日。`teo` 类型数据收件日可以晚于请求日。
 
-获取到文件路径后，以 gzip 格式解压并阅读内部内容即可。
+EdgeOne 文件仍为 gzip。`qcloud_part.path` 是逻辑定位符，使用下方的 `shared.storage.open_archive`，通过 SQLite 索引读取压缩数据。
 
 ## 一键打开日志
 
@@ -85,9 +85,10 @@ PY
 
 ```bash
 DAY=2026-01-02 HOST=www.example.net PYTHONPATH=src python3 - <<'PY'
-import os, json, gzip, sqlite3
+import os, json, sqlite3
 from pathlib import Path
 from shared.cdn import parse_line
+from shared.storage import open_archive
 STATE, DAY, HOST = (os.environ[k] for k in ("STATE", "DAY", "HOST"))
 db = sqlite3.connect((Path(STATE) / "traffic.sqlite3").resolve().as_uri() + "?mode=ro", uri=True)
 paths = [r[0] for r in db.execute(
@@ -97,8 +98,7 @@ db.close()
 def top5():
     found = 0
     for path in paths:
-        full = Path(STATE) / path
-        with gzip.open(full, "rb") as f:
+        with open_archive(Path(STATE), path) as f:
             for line in f:
                 rec = parse_line(line, with_request=True)
                 if rec is None: continue

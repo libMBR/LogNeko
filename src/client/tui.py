@@ -3,7 +3,6 @@
 import argparse
 import base64
 import curses
-import gzip
 import json
 import math
 import re
@@ -34,6 +33,7 @@ from client.sort import (DEFAULT_REQUEST_ORDER, DEFAULT_SITE_ORDER, REQUEST_SORT
 from client.panel import (cell_width, daily_traffic_columns, fit_text, format_traffic, site_rows, source_seed,
                            table_layout, table_line)
 from shared.config import configure
+from shared.storage import open_archive
 
 MAIN_TABS = ('Log', 'Dashboard')
 DETAIL_TABS = ('Parsed', 'Raw')
@@ -733,7 +733,7 @@ def load_request(state, reference):
     source, tag, path, index = reference
     if not isinstance(index, int) or index < 0:
         raise ValueError('Invalid record reference')
-    with gzip.open(state / path, 'rb') as stream:
+    with open_archive(state, path) as stream:
         if source == 'teo':
             data = stream.read(MAX_LOG + 1)
             if len(data) > MAX_LOG:
@@ -1150,7 +1150,7 @@ def raw_view(win, db, state, dates, row, errors, merged_view=None, *, error_only
 
         for path in archive_paths(db, dates, source, tag):
             try:
-                with gzip.open(state / path, 'rb') as stream:
+                with open_archive(state, path) as stream:
                     for r in records(stream, source, host, errors, with_index=True, archive_path=path,
                                      error_only=error_only, with_cache=True, with_duration=True,
                                      with_request_size=True, with_timeout=True):

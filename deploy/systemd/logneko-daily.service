@@ -1,5 +1,5 @@
 [Unit]
-Description=LogNeko: compact EdgeOne event-day archives
+Description=LogNeko: compact EdgeOne and Tencent CDN archives
 
 [Service]
 Type=oneshot
@@ -13,5 +13,5 @@ RuntimeDirectory=@RUNTIME_DIRECTORY@
 RuntimeDirectoryPreserve=yes
 ReadWritePaths=@STATE@
 WorkingDirectory=@APP@
-ExecStart=@FLOCK@ @COLLECT_LOCK@ @PYTHON@ -m server.collector@CONFIG_ARGS@ archive-teo
+ExecStart=@FLOCK@ @COLLECT_LOCK@ @PYTHON@ -m server.collector@CONFIG_ARGS@ archive-daily
 TimeoutStartSec=@DAILY_TIMEOUT@

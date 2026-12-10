@@ -75,6 +75,7 @@ class SiteConfiguration(unittest.TestCase):
     def test_invalid_operational_limits_are_rejected(self):
         for text in ('[client]\ndays=0\n', '[archive]\nretention_days="10"\n',
                      '[cdn]\ndays=31\n', '[transfer]\nattempts=0\n',
+                     '[cdn]\nblock_bytes=4194305\n', '[cdn]\nzstd_level=23\n',
                      '[receiver.edge]\nport=65536\n', '[archive]\nlocal_node="unknown"\n'):
             with self.subTest(config=text), self.assertRaises(ValueError):
                 config.load_config(self.site(text))

@@ -261,7 +261,7 @@ class PanelUI(unittest.TestCase):
         clicks = [(0, 20, 2, 0, down), *wheel, (0, 29, 2, 0, curses.BUTTON1_CLICKED),
                   (0, 33, 2, 0, curses.BUTTON1_CLICKED)]
         with patch('client.tui.archive_paths', return_value=['fixture.gz']), \
-                patch('client.tui.gzip.open', return_value=io.BytesIO(data)), \
+                patch('client.tui.open_archive', return_value=io.BytesIO(data)), \
                 patch('client.tui.curses.getmouse', side_effect=clicks):
             raw_view(win, None, Path('.'), (self.day, self.day), ('teo', 'feed', 'example.net'), False)
         self.assertIn('1/30 requests', line_at(win.frames[1], 10, win.width))
@@ -577,7 +577,7 @@ class PanelUI(unittest.TestCase):
             for five, errors, expected in ((False, False, 37), (True, False, 12), (False, True, 12)):
                 with self.subTest(width=width, five=five, errors=errors), \
                         patch('client.tui.archive_paths', return_value=['fixture.gz']), \
-                        patch('client.tui.gzip.open', side_effect=lambda *_: io.BytesIO(data)):
+                        patch('client.tui.open_archive', side_effect=lambda *_: io.BytesIO(data)):
                     win = Screen([ord('q')], width)
                     raw_view(win, None, Path('.'), (self.day, self.day), ('teo', 'feed', 'example.net'), five,
                              error_only=errors, chrome=self.chrome)
@@ -591,7 +591,7 @@ class PanelUI(unittest.TestCase):
                                 EdgeResponseBytes=100) for i in range(37)]).encode()
         win = Screen([-1] * 25 + [ord('q')])
         with patch('client.tui.archive_paths', return_value=['fixture.gz']), \
-                patch('client.tui.gzip.open', side_effect=lambda *_: io.BytesIO(data)), \
+                patch('client.tui.open_archive', side_effect=lambda *_: io.BytesIO(data)), \
                 patch('client.tui.time.monotonic', side_effect=itertools.count(step=.01)):
             raw_view(win, None, Path('.'), (self.day, self.day), ('teo', 'feed', 'example.net'), False)
         self.assertRegex(line_at(win.frames[0], 10, win.width), r'\d+/scanning requests')
@@ -614,7 +614,7 @@ class PanelUI(unittest.TestCase):
         late = batch(('05:00:00+00:00', '/newest'), ('04:00:00+00:00', '/same-b'))
         win = Screen([ord('j'), 10, ord('q')])
         with patch('client.tui.archive_paths', return_value=['first.gz', 'last.gz']), \
-                patch('client.tui.gzip.open', side_effect=[io.BytesIO(early), io.BytesIO(late)]), \
+                patch('client.tui.open_archive', side_effect=[io.BytesIO(early), io.BytesIO(late)]), \
                 patch('client.tui.request_view') as detail:
             raw_view(win, None, Path('.'), (self.day, self.day), ('teo', 'feed', 'example.net'), False)
         self.assertEqual([line_at(win.frames[0], y, win.width).split()[-1] for y in range(3, 7)],
@@ -631,7 +631,7 @@ class PanelUI(unittest.TestCase):
         win = Screen([ord('j'), ord('s'), ord('j'), ord('j'), ord('j'), 10, 10, 10,
                       ord('s'), 10, ord('j'), 10, ord('q')])
         with patch('client.tui.archive_paths', return_value=['sorted.gz']), \
-                patch('client.tui.gzip.open', return_value=io.BytesIO(data)) as archive, \
+                patch('client.tui.open_archive', return_value=io.BytesIO(data)) as archive, \
                 patch('client.tui.request_view') as detail:
             raw_view(win, None, Path('.'), (self.day, self.day), ('teo', 'feed', 'example.net'), False)
         archive.assert_called_once()

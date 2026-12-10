@@ -1,6 +1,5 @@
 """Conservative, read-only reconciliation of edge and origin observations."""
 
-import gzip
 import hashlib
 import json
 import math
@@ -19,6 +18,7 @@ from client.panel import daily_traffic_columns
 from client.status import explicit_timeout
 
 from shared.config import get_config, origin_nodes
+from shared.storage import open_archive
 CLOCK_SLOP = 2
 
 
@@ -240,7 +240,7 @@ class MergedView:
                 with_fields=False):
         source, tag, digest, stored, path = batch
         receipt = datetime.fromisoformat(stored).date()
-        with gzip.open(self.state / path, 'rb') as stream:
+        with open_archive(self.state, path) as stream:
             if source == 'teo':
                 raw = stream.read(MAX_LOG + 1)
                 if len(raw) > MAX_LOG:

@@ -55,7 +55,9 @@ LogNeko 读取 TOML 配置与 JSON 凭据文件。位于 `config/config.toml`。
 
 ## 归档布局
 
-日志使用 UTC+08:00 的请求日期。EdgeOne 数据落在 `raw/teo/<registrable-domain>/daily/YYYY/MM/DD` 下，qcloud 数据落在 `raw/qcloud/<account-id>/YYYY/MM/DD` 下，站点 TOML `cdn.account_id` 保存数字账户 ID。重新分区会在报告中保留区域与 feed 元数据，为保留期留住接收时间戳，并将无日期输入单独存储。日期混合的经典 CDN 归档保留原始 gzip，与带日期的可搜索分片并存。
+日志按 UTC+08:00 的请求日期归档。EdgeOne 数据存放在 `raw/teo/<registrable-domain>/daily/YYYY/MM/DD`。站点配置 `cdn.account_id` 保存腾讯云 CDN 数字账号 ID。接收日期决定保留期。
+
+qcloud 原始文本压缩为 Zstandard 帧，存放于 `raw/qcloud/<account-id>/<full-host>/YYYY/MM/DD`。`cdn.block_bytes` 默认为 `4194304` 字节，`cdn.zstd_level` 默认为 `9`。每个数据块只包含同一接收日期的数据。主机或日期无法确定时，对应的路径分量为 `_unassigned`。SQLite 记录原批次和按日查询视图对应的字节范围，供查询和重算使用。
 
 ## 私有材料
 

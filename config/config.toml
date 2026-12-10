@@ -63,6 +63,8 @@ network_timeout = 30
 importer_timeout = 300
 credentials = "/etc/logneko/qcloud.json"
 account_id = ""
+block_bytes = 4194304
+zstd_level = 9
 
 [receiver]
 profile = "collector"
