@@ -209,7 +209,7 @@ class PanelUI(unittest.TestCase):
 
         with patch('client.tui.curses.getmouse', side_effect=click):
             viewer(win, self.db, Path('.'), (self.day, self.day), 'all', '', False)
-        self.assertIn('[T]op [B]ottom', line_at(win.frames[0], 11, win.width))
+        self.assertRegex(line_at(win.frames[0], 11, win.width), r'\bTop +Bottom\b')
         self.assertIn('15/15', line_at(win.frames[1], 10, win.width))
         self.assertIn('1/15', line_at(win.frames[2], 10, win.width))
         self.assertIn('2/15', line_at(win.frames[3], 10, win.width))
@@ -341,16 +341,18 @@ class PanelUI(unittest.TestCase):
                 self.assertIn('records parsed from 0 files (0 merged)', status)
                 self.assertNotIn('read failures', status)
 
-    def test_traffic_orders_by_bidirectional_totals_and_shows_coverage_in_status(self):
+    def test_bidirectional_traffic_coverage_notice_is_hidden_on_log_home(self):
         self.db.execute('UPDATE daily SET total_bytes=56000, request_bytes_known=requests-1 '
                         'WHERE day=? AND host=?', (str(self.day), 'b.example.com'))
-        win = Screen([curses.KEY_RIGHT, ord('q')], height=24)
+        win = Screen([curses.KEY_RIGHT, curses.KEY_LEFT, 10, ord('q')], height=24)
         viewer(win, self.db, Path('.'), (self.day, self.day), 'all', '', False)
-        log, dashboard = win.frames
+        log, dashboard, _, scoped = win.frames
         self.assertIn('56.0 KB', line_at(log, 3, win.width))
+        self.assertNotIn('Traffic lower bound', line_at(log, 22, win.width))
         self.assertIn('124.0 KB', line_at(dashboard, 4, win.width))
         self.assertIn('Traffic over time', line_at(dashboard, 3, win.width))
         self.assertIn('Traffic lower bound', line_at(dashboard, 22, win.width))
+        self.assertIn('Traffic lower bound', line_at(scoped, 22, win.width))
         self.assertRegex(line_at(dashboard, 14, win.width), r'b\.example\.com\s+56\.0 KB')
         self.assertRegex(line_at(dashboard, 15, win.width), r'example\.com\.example\.net\s+50\.0 KB')
 

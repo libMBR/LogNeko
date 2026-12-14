@@ -431,7 +431,7 @@ def footer(win, controls, key_attr, source='', *, scroll=False, row=None, right_
         else:
             entries.append(('', key, '', ' ' + label if label else ''))
     if scroll:
-        entries[1:1] = [('[', 'T', ']op', ''), ('[', 'B', ']ottom', ''), ('', '↑↓', '', ' scroll')]
+        entries[1:1] = [('', 'T', 'op', ''), ('', 'B', 'ottom', ''), ('', '↑↓', '', ' scroll')]
     if not entries:
         return ()
     minimum = sum(1 + cell_width(before + key + after) for before, key, after, _ in entries) - 1
@@ -1470,7 +1470,7 @@ def viewer(win, db, state, dates, source, host, errors, *, error_only=False):
                 status += ' | ' + ' | '.join(filters)
             if error_gap:
                 status += ' | ERR lower bound'
-            if selected is not None and selected.traffic_lower_bound:
+            if scope is not None and selected is not None and selected.traffic_lower_bound:
                 status += ' | Traffic lower bound'
             put(win, h-2, notice or status)
             controls = [('Enter', 'open')] if rows else []

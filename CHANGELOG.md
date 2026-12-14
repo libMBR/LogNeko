@@ -4,6 +4,8 @@
 - Compact qcloud logs into Zstandard blocks at level 9 by default. SQLite indexes the original log text and preserves batch identities, record order, and dated query views.
 - Pack newly collected qcloud batches during daily maintenance. The collector and query environments require the `zstandard` Python package.
 - Preview and migrate retained qcloud archives with `compact-qcloud`. See the [update guide](docs/update.md) for backup, verification, and rollback.
+- Scroll shortcuts display `Top` and `Bottom` with the first letters highlighted.
+- Log home screen: traffic totals still appear in the table; the status line no longer shows a traffic coverage notice.
 
 ## 0.0.1
 - Initial
