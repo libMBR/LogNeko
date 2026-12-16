@@ -47,7 +47,7 @@ sqlite3 -readonly "$DB" "SELECT DISTINCT path FROM qcloud_part WHERE day='2026-0
 
 `day` always uses the request occurrence date in Beijing time (UTC+8). The receipt date of `teo` type data may be later than the request date.
 
-EdgeOne files use gzip. `qcloud_part.path` is a logical locator. Use `shared.storage.open_archive` to follow its SQLite index to the compressed data as shown below.
+The EdgeOne example reads Zstandard and historical gzip segments plus pending gzip batches. For qcloud, `qcloud_part.path` is a logical locator. Use `shared.storage.open_archive` to resolve it through SQLite. Run these examples from the repository root or the installed application directory.
 
 ## Opening Logs with One Click
 
@@ -55,23 +55,28 @@ EdgeOne files use gzip. `qcloud_part.path` is a logical locator. Use `shared.sto
 
 ```bash
 export STATE
-DAY=2026-01-02 HOST=www.example.net python3 - <<'PY'
-import gzip, json, os, sqlite3
-from datetime import datetime, timedelta, timezone
+DAY=2026-01-02 HOST=www.example.net PYTHONPATH=src python3 - <<'PY'
+import json, os, sqlite3
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from shared.archive import archive_units, edge_archive_objects
+from shared.storage import open_archive
 state, tz = Path(os.environ["STATE"]), timezone(timedelta(hours=8))
 uri = (state / "traffic.sqlite3").resolve().as_uri() + "?mode=ro"
 db = sqlite3.connect(uri, uri=True)
 host = os.environ["HOST"].strip().lower().split(":")[0].rstrip(".")
-day, n = os.environ["DAY"], 0
-for (path,) in db.execute("SELECT DISTINCT path FROM edge_segment WHERE day=? ORDER BY path", (day,)):
-    with gzip.open(state / path, "rt", encoding="utf-8") as f:
-        for line in f:
-            rec = json.loads(line)["record"]
+day, n = date.fromisoformat(os.environ["DAY"]), 0
+for *_, path in archive_units(db, (day, day), 'teo'):
+    with open_archive(state, path, db=db) as f:
+        for rec in edge_archive_objects(f.read(), path):
+            if not isinstance(rec, dict): continue
             if str(rec.get("RequestHost", "")).strip().lower().split(":")[0].rstrip(".") != host:
                 continue
-            ts = datetime.fromisoformat(rec["RequestTime"].replace("Z", "+00:00"))
-            if ts.utcoffset() is None or ts.astimezone(tz).date().isoformat() != day: continue
+            try:
+                ts = datetime.fromisoformat(rec["RequestTime"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if ts.utcoffset() is None or ts.astimezone(tz).date() != day: continue
             print(json.dumps({"time": ts.astimezone(tz).isoformat(), "requestId": rec.get("RequestID"),
                               "status": rec.get("EdgeResponseStatusCode"), "method": rec.get("RequestMethod"),
                               "url": rec.get("RequestUrl"),

@@ -13,6 +13,7 @@ import tempfile
 import zlib
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 
 from shared.config import get_config
@@ -29,8 +30,8 @@ def retention_days():
 
 
 EDGE_SEGMENT_RAW = 16 * 1024 ** 2
-EDGE_ARCHIVE_WINDOW = 256
-EDGE_DAY_NAME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}--([a-f0-9]{64})\.jsonl\.gz')
+EDGE_ARCHIVE_WINDOW = 2048
+EDGE_DAY_NAME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}--([a-f0-9]{64})\.jsonl\.(?:gz|zst)')
 HASH = re.compile(r'[a-f0-9]{64}')
 HOST = re.compile(r'[a-z0-9._:\[\]-]{1,253}', re.I | re.ASCII)
 NGINX = re.compile(rb'\[([^]]+)\] (\S+) .*? ([0-9]{3}) ([0-9]+) [0-9.]+ \S+ "[^"]*" "([^"]*)"')
@@ -250,20 +251,28 @@ def edge_objects(raw):
     yield from values if isinstance(values, list) else [values]
 
 
-def edge_archive_objects(raw, path=None):
-    """Decode vendor batches or indexed event-day records with their integrity check."""
+def edge_archive_objects(raw, path=None, *, start=0):
+    """Verify the whole segment and decode records from the selected ordinal."""
     match = EDGE_DAY_NAME.fullmatch(Path(path).name) if path is not None else None
     if match is None:
-        yield from edge_objects(raw)
+        items = edge_objects(raw)
+        yield from islice(items, start, None) if start else items
         return
     if hashlib.sha256(raw).hexdigest() != match[1]:
         raise ValueError('EdgeOne day archive SHA-256 mismatch')
-    for envelope in _edge_archive_envelopes(raw):
+    for envelope in _edge_archive_envelopes(raw, start=start):
         yield envelope['record']
 
 
-def _edge_archive_envelopes(raw):
-    for envelope in edge_objects(raw):
+def _edge_archive_envelopes(raw, *, start=0):
+    # Day archives are JSON Lines. Skip preceding records before JSON decoding.
+    for line in io.BytesIO(raw):
+        if line.isspace():
+            continue
+        if start:
+            start -= 1
+            continue
+        envelope = json.loads(line)
         if (not isinstance(envelope, dict) or envelope.get('_archive') != 'edgeone-day-v1'
                 or not isinstance(envelope.get('batch_hash'), str) or not HASH.fullmatch(envelope['batch_hash'])
                 or type(envelope.get('record_index')) is not int or envelope['record_index'] < 0
@@ -345,6 +354,8 @@ def database(state, *, initialize_errors=True, initialize_bytes=True):
             PRIMARY KEY (day, source, tag, host)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS batch_path ON batch(path) WHERE path IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS edge_pending ON batch(stored_day,tag,hash)
+            WHERE source='teo' AND path IS NOT NULL;
         CREATE TABLE IF NOT EXISTS edge_segment (
             tag TEXT, hash TEXT, day TEXT, stored_day TEXT, path TEXT, compressed_hash TEXT,
             bytes INTEGER, raw_bytes INTEGER, records INTEGER, PRIMARY KEY (tag, hash)
@@ -699,7 +710,8 @@ def _recount_edgeone(db, state, keys, add, stats, pending=None, *, labels=None):
             if batch not in packed:
                 # One bit per original record proves each envelope index is unique.
                 packed[batch] = [count, count + unclassified, bytearray((count + unclassified + 7) // 8)]
-        if Path(path).name != f'{stored}--{digest}.jsonl.gz' or not HASH.fullmatch(digest):
+        match = EDGE_DAY_NAME.fullmatch(Path(path).name)
+        if not match or match[1] != digest or not match[0].startswith(stored + '--'):
             raise ValueError(f'Invalid EdgeOne day archive name: {path}')
         raw = _recount_raw(state, path, compressed, digest, size, db=db)
         if len(raw) != raw_size:
@@ -1015,40 +1027,56 @@ def _stage_edge_archive(db, state, relative, data, raw_hash):
             db.execute('INSERT OR IGNORE INTO archive_gc VALUES (?)', (relative,))
     path = state / relative
     if path.exists():
-        existing = path.read_bytes()
-        if hashlib.sha256(unpack(existing)).hexdigest() != raw_hash:
-            raise ValueError('Existing archive content mismatch')
-        return existing
+        read_archive(state, relative, raw_hash=raw_hash, db=db)
+        return path.read_bytes()
     save(path, data)
     return data
 
 
-def archive_edgeone(db, state):
-    """Compact received EO records into immutable CST event-day gzip segments.
+def _edge_compressor():
+    import zstandard as zstd
+
+    return zstd.ZstdCompressor(level=9, write_checksum=True, write_content_size=True)
+
+
+def _edge_windows(db, flush):
+    # Keep today's partial windows visible through the original batch locators.
+    today = datetime.now(CST).date().isoformat()
+    pending = '''FROM batch b WHERE source='teo' AND path IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM edge_packed p WHERE p.tag=b.tag AND p.hash=b.hash)'''
+    groups = db.execute(f'''SELECT stored_day,tag,count(*) {pending}
+        GROUP BY stored_day,tag ORDER BY stored_day,tag''').fetchall()
+    for stored, tag, count in groups:
+        if not flush and stored == today:
+            count -= count % EDGE_ARCHIVE_WINDOW
+        for _ in range(0, count, EDGE_ARCHIVE_WINDOW):
+            yield db.execute(f'''SELECT tag,hash,stored_day,path,compressed_hash {pending}
+                AND stored_day=? AND tag=? ORDER BY hash LIMIT ?''',
+                (stored, tag, EDGE_ARCHIVE_WINDOW)).fetchall()
+
+
+def archive_edgeone(db, state, *, flush=True):
+    """Compact received EO records into immutable CST event-day Zstandard segments.
 
     Call under the collector flock. Input batch hashes remain the replay keys;
     segment hashes verify the canonical JSON envelopes and complete vendor fields.
     """
     archive_gc(db, state)
     stats = dict(batches=0, records=0, unclassified=0, segments=0)
-    while True:
-        pending = db.execute('''SELECT tag,hash,stored_day,path,compressed_hash FROM batch b
-            WHERE source='teo' AND path IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM edge_packed p WHERE p.tag=b.tag AND p.hash=b.hash)
-            ORDER BY tag,hash LIMIT ?''', (EDGE_ARCHIVE_WINDOW,)).fetchall()
-        if not pending:
-            return stats
+    compressor = None
+    for pending in _edge_windows(db, flush):
+        if compressor is None:
+            compressor = _edge_compressor()
         buffers, segments, members, completed = {}, [], set(), []
         buffered = 0
 
-        def flush():
+        def write_segments():
             nonlocal buffered
             for (tag, domain, day, stored), bucket in buffers.items():
                 raw = b''.join(bucket['lines'])
                 digest = hashlib.sha256(raw).hexdigest()
-                relative = edge_segment_path(domain, day, stored, digest).as_posix()
-                data = _stage_edge_archive(db, state, relative,
-                                           gzip.compress(raw, compresslevel=6, mtime=0), digest)
+                relative = edge_segment_path(domain, day, stored, digest, codec='zst').as_posix()
+                data = _stage_edge_archive(db, state, relative, compressor.compress(raw), digest)
                 segments.append((tag, digest, day, stored, relative, hashlib.sha256(data).hexdigest(),
                                  len(data), len(raw), len(bucket['lines'])))
                 members.update((tag, batch_hash, digest) for batch_hash in bucket['batches'])
@@ -1083,7 +1111,7 @@ def archive_edgeone(db, state):
                     unknown += 1
                     continue
                 if buffered and buffered + len(line) > EDGE_SEGMENT_RAW:
-                    flush()
+                    write_segments()
                 bucket = buffers.setdefault((tag, domain, day, stored), dict(lines=[], batches=set()))
                 bucket['lines'].append(line)
                 bucket['batches'].add(digest)
@@ -1097,7 +1125,7 @@ def archive_edgeone(db, state):
                 _stage_edge_archive(db, state, quarantine, data, digest)
             completed.append((tag, digest, old_path, quarantine, count, unknown))
         if buffers:
-            flush()
+            write_segments()
         db.execute('BEGIN IMMEDIATE')
         with db:
             db.executemany('INSERT INTO edge_segment VALUES (?,?,?,?,?,?,?,?,?)', segments)
@@ -1117,6 +1145,7 @@ def archive_edgeone(db, state):
         stats['unclassified'] += sum(row[5] for row in completed)
         stats['segments'] += len(segments)
         archive_gc(db, state)
+    return stats
 
 
 

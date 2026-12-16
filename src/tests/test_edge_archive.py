@@ -8,6 +8,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import zstandard as zstd
+
 import shared.archive as traffic
 TAG = 'eo-mainland'
 PRIOR_DAY = '2028-05-31'
@@ -60,7 +62,7 @@ class EdgeArchive(unittest.TestCase):
         return traffic.archive_units(self.db, (day, day), **filters)
 
     def read_raw(self, path):
-        return gzip.decompress((self.state / path).read_bytes())
+        return zstd.ZstdDecompressor().decompress((self.state / path).read_bytes())
 
     def metrics(self):
         return (self.db.execute('SELECT * FROM daily ORDER BY day,source,tag,host').fetchall(),
@@ -103,7 +105,7 @@ class EdgeArchive(unittest.TestCase):
                 raw = self.read_raw(path)
                 digest = hashlib.sha256(raw).hexdigest()
                 self.assertEqual(Path(path), Path('raw', 'teo', 'example.net', 'daily', *day.split('-'),
-                                                  f'{receipt_day}--{digest}.jsonl.gz'))
+                                                  f'{receipt_day}--{digest}.jsonl.zst'))
                 envelopes = [json.loads(line) for line in raw.splitlines()]
                 found.extend(encode(envelope) for envelope in envelopes)
                 self.assertEqual(list(map(encode, traffic.edge_archive_objects(raw, path))),
@@ -124,6 +126,26 @@ class EdgeArchive(unittest.TestCase):
         paths = {unit[4] for day in expected for unit in self.units(day)}
         self.assertEqual({path: (self.state / path).read_bytes() for path in paths}, snapshots)
         self.assertEqual(self.metrics(), metrics)
+
+    def test_collection_keeps_partial_windows_queryable_until_full_or_next_day(self):
+        with patch.object(traffic, 'EDGE_ARCHIVE_WINDOW', 3):
+            for marker in ('a', 'b'):
+                self.ingest(encode(edge_record(marker)))
+            self.ingest(encode(edge_record('overseas')), tag='eo-overseas')
+            self.assertEqual(traffic.archive_edgeone(self.db, self.state, flush=False)['batches'], 0)
+            self.assertCountEqual([json.loads(gzip.decompress((self.state / u[4]).read_bytes()))['RequestID']
+                                   for u in self.units()], ['a', 'b', 'overseas'])
+            for marker in ('c', 'd'):
+                self.ingest(encode(edge_record(marker)))
+            metrics = self.metrics()
+            self.assertEqual(traffic.archive_edgeone(self.db, self.state, flush=False)['batches'], 3)
+            self.assertCountEqual([Path(u[4]).suffix for u in self.units()], ['.zst', '.gz', '.gz'])
+            self.now += timedelta(days=1)
+            self.assertEqual(traffic.archive_edgeone(self.db, self.state, flush=False)['batches'], 2)
+            self.assertCountEqual([r['RequestID'] for u in self.units()
+                                   for r in traffic.edge_archive_objects(self.read_raw(u[4]), u[4])],
+                                  ['a', 'b', 'c', 'd', 'overseas'])
+            self.assertEqual(self.metrics(), metrics)
 
     def test_mixed_json_lines_keep_quarantine_and_archive_valid_records(self):
         before = edge_record('before')
@@ -197,7 +219,7 @@ class EdgeArchive(unittest.TestCase):
         raw = self.read_raw(path)
         modified = raw.replace(b'content-marker', b'changed-marker')
         self.assertNotEqual(raw, modified)
-        (self.state / path).write_bytes(gzip.compress(modified, mtime=0))
+        (self.state / path).write_bytes(zstd.ZstdCompressor(write_checksum=True).compress(modified))
         with self.assertRaises(ValueError):
             next(traffic.edge_archive_objects(self.read_raw(path), path))
 
@@ -283,7 +305,7 @@ class EdgeArchive(unittest.TestCase):
         self.assertEqual(list(traffic.edge_archive_objects(self.read_raw(unit[4]), unit[4])), [record])
         quarantine = self.state / self.batch_path(digest)
         self.assertEqual(quarantine.read_bytes(), data)
-        self.assertEqual(set((self.state / 'raw').rglob('*.gz')), {self.state / unit[4], quarantine})
+        self.assertEqual({p for p in (self.state / 'raw').rglob('*') if p.is_file()}, {self.state / unit[4], quarantine})
         self.assertEqual(self.db.execute('SELECT path FROM archive_gc').fetchall(), [])
         self.assertEqual(self.metrics(), metrics)
 

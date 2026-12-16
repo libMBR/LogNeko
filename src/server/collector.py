@@ -211,7 +211,7 @@ def collect(db, state, logs, mode):
     if mode == 'nginx':
         prune(db, state)
     else:
-        archive_edgeone(db, state)
+        archive_edgeone(db, state, flush=False)
     report(db, state)
     if failures:
         raise SystemExit(1)
@@ -310,7 +310,8 @@ def main():
             ingest(db, args.state, 'qcloud', args.area, data)
         elif args.command in ('archive-teo', 'archive-daily'):
             prune(db, args.state)
-            print(json.dumps(archive_edgeone(db, args.state), sort_keys=True), flush=True)
+            result = archive_edgeone(db, args.state, flush=args.command == 'archive-teo')
+            print(json.dumps(result, sort_keys=True), flush=True)
             if args.command == 'archive-daily' and config['cdn']['account_id']:
                 pack_qcloud(db, args.state, config)
             report(db, args.state)

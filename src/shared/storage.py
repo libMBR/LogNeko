@@ -1,4 +1,4 @@
-"""Read logical archive paths backed by gzip files or indexed Zstandard spans."""
+"""Read logical archive paths backed by gzip files, Zstandard segments or indexed spans."""
 
 import gzip
 import hashlib
@@ -110,11 +110,15 @@ def _archive_index(state, db):
         raise ValueError('Cannot read Qcloud archive index') from exc
 
 
+def _zstd_bound(raw_size):
+    return raw_size + raw_size // 256 + 1024
+
+
 def _block_codec(codec, size, raw_size):
     if codec != 'zstd':
         raise ValueError('Unknown Qcloud archive codec')
     if (not isinstance(raw_size, int) or not 0 < raw_size <= MAX_LOG
-            or not isinstance(size, int) or not 0 < size <= raw_size + raw_size // 256 + 1024):
+            or not isinstance(size, int) or not 0 < size <= _zstd_bound(raw_size)):
         raise ValueError('Invalid Qcloud block size')
 
 
@@ -130,6 +134,21 @@ def _cache_frame(key, raw):
             _frame_cache_bytes -= len(old)
         _frame_cache[key] = raw
         _frame_cache_bytes += len(raw)
+
+
+def _decompress_zstd(data, expected_size=None):
+    import zstandard as zstd
+
+    name = 'Qcloud Zstandard frame' if expected_size is not None else 'Zstandard archive'
+    try:
+        frame = zstd.get_frame_parameters(data)
+        size = frame.content_size
+        if (not 0 < size <= MAX_LOG or frame.window_size > size or not frame.has_checksum
+                or (expected_size is not None and size != expected_size)):
+            raise ValueError(f'Invalid {name} parameters')
+        return zstd.ZstdDecompressor().decompress(data, max_output_size=size, allow_extra_data=False)
+    except zstd.ZstdError as exc:
+        raise ValueError(f'Invalid {name}') from exc
 
 
 def _read_block(state, relative, codec, compressed_hash, raw_hash, size, raw_size, *, cache=True):
@@ -150,15 +169,7 @@ def _read_block(state, relative, codec, compressed_hash, raw_hash, size, raw_siz
         data = stream.read(size + 1)
     if len(data) != size or hashlib.sha256(data).hexdigest() != compressed_hash:
         raise ValueError('Qcloud block compressed size or SHA-256 mismatch')
-    import zstandard as zstd
-
-    try:
-        frame = zstd.get_frame_parameters(data)
-        if frame.content_size != raw_size or frame.window_size > raw_size or not frame.has_checksum:
-            raise ValueError('Invalid Qcloud Zstandard frame parameters')
-        raw = zstd.ZstdDecompressor().decompress(data, max_output_size=raw_size, allow_extra_data=False)
-    except zstd.ZstdError as exc:
-        raise ValueError('Invalid Qcloud Zstandard frame') from exc
+    raw = _decompress_zstd(data, raw_size)
     if len(raw) != raw_size or hashlib.sha256(raw).hexdigest() != raw_hash:
         raise ValueError('Qcloud block raw size or SHA-256 mismatch')
     if key is not None:
@@ -253,13 +264,28 @@ def _open_legacy(state, relative):
     return _BoundedGzip(filename=_safe_path(state, relative), mode='rb')
 
 
+def _compressed_size(file, expected, limit):
+    size = os.fstat(file.fileno()).st_size
+    if size > limit or (expected is not None and (not isinstance(expected, int) or size != expected)):
+        raise ValueError('Compressed archive size mismatch or exceeds limit')
+    return size
+
+
+def _read_zstd(state, relative, compressed_hash=None, compressed_size=None):
+    with _safe_path(state, relative).open('rb') as file:
+        size = _compressed_size(file, compressed_size, _zstd_bound(MAX_LOG))
+        data = file.read(size + 1)
+    if len(data) != size:
+        raise ValueError('Compressed archive size mismatch or exceeds limit')
+    if compressed_hash is not None and hashlib.sha256(data).hexdigest() != compressed_hash:
+        raise ValueError('Compressed archive SHA-256 mismatch')
+    return _decompress_zstd(data)
+
+
 def _read_gzip(state, relative, compressed_hash=None, compressed_size=None):
     with _safe_path(state, relative).open('rb') as file:
         if compressed_size is not None or compressed_hash is not None:
-            size = os.fstat(file.fileno()).st_size
-            if (size > MAX_LOG or (compressed_size is not None
-                    and (not isinstance(compressed_size, int) or size != compressed_size))):
-                raise ValueError('Compressed archive size mismatch or exceeds limit')
+            _compressed_size(file, compressed_size, MAX_LOG)
             if compressed_hash is not None:
                 if hashlib.file_digest(file, 'sha256').hexdigest() != compressed_hash:
                     raise ValueError('Compressed archive SHA-256 mismatch')
@@ -268,12 +294,14 @@ def _read_gzip(state, relative, compressed_hash=None, compressed_size=None):
             return stream.read()
 
 
-def _resolve_archive(state, relative, db, packed, legacy):
+def _resolve_archive(state, relative, db, packed, physical):
+    if relative.endswith('.jsonl.zst'):
+        return physical()
     with _archive_index(state, db) as index:
         if (ref := _ref(index, relative)) is not None:
             return packed(index, ref)
     try:
-        return legacy()
+        return physical()
     except FileNotFoundError:
         # Compaction may have published the index and retired the gzip after lookup.
         if db is None or not db.in_transaction:
@@ -284,7 +312,7 @@ def _resolve_archive(state, relative, db, packed, legacy):
 
 
 def read_archive(state, relative, raw_hash=None, compressed_hash=None, compressed_size=None, *, db=None):
-    """Read and verify a logical archive; original gzip metadata applies only to legacy files."""
+    """Read and verify a logical archive; compressed metadata applies only to physical files."""
     state = Path(state).resolve()
     relative = _relative(relative)
 
@@ -293,23 +321,30 @@ def read_archive(state, relative, raw_hash=None, compressed_hash=None, compresse
             raise ValueError('Logical Qcloud archive SHA-256 mismatch')
         return _read_packed(index, state, relative, *ref)
 
-    def legacy():
-        raw = _read_gzip(state, relative, compressed_hash, compressed_size)
+    def physical():
+        read = _read_zstd if relative.endswith('.jsonl.zst') else _read_gzip
+        raw = read(state, relative, compressed_hash, compressed_size)
         if raw_hash is not None and hashlib.sha256(raw).hexdigest() != raw_hash:
             raise ValueError('Uncompressed archive SHA-256 mismatch')
         return raw
 
-    return _resolve_archive(state, relative, db, packed, legacy)
+    return _resolve_archive(state, relative, db, packed, physical)
 
 
 @contextmanager
 def open_archive(state, relative, *, db=None):
-    """Yield a seekable binary stream, validating packed archives before yielding."""
+    """Yield a seekable binary stream, validating Zstandard frames before yielding."""
     state = Path(state).resolve()
     relative = _relative(relative)
+
+    def physical():
+        if relative.endswith('.jsonl.zst'):
+            return io.BytesIO(_read_zstd(state, relative))
+        return _open_legacy(state, relative)
+
     with _resolve_archive(state, relative, db,
                           lambda index, ref: io.BytesIO(_read_packed(index, state, relative, *ref)),
-                          lambda: _open_legacy(state, relative)) as stream:
+                          physical) as stream:
         yield stream
 
 

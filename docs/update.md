@@ -8,7 +8,7 @@ Choose the approved release or commit. Review its [changelog](../CHANGELOG.md) f
 
 ## 2. Preflight
 
-Install the dependencies listed in [requirements.txt](../requirements.txt) in the environments used by the collector and query command. For qcloud compaction, verify that the service Python can import `zstandard`. Copy the deployed site TOML to the private `local/config.toml`, compare it with the target defaults, and render the selected role plans with `--config local/config.toml --dry-run` as described in the [deployment guide](deployment.md).
+Install [requirements.txt](../requirements.txt) in the collector and query environments. Verify that both can import `zstandard` for EdgeOne and qcloud. Copy the deployed site TOML to the private `local/config.toml`, compare it with the target defaults, and preview the selected roles with `--config local/config.toml --dry-run` as described in the [deployment guide](deployment.md).
 
 ## 3. Pause writes and back up
 
@@ -18,9 +18,11 @@ Record which timers are enabled and active. Stop the archive timers, wait for ru
 
 Install the selected roles using the commands in the [deployment guide](deployment.md). The installer can enable and start units from `deployment.roles.<collector-node>.enable_units`. To keep timers stopped until acceptance, set `enable_units = []` in the actual collector node’s role table in the temporary site overlay. Verify the installed paths and file ownership, then reload systemd. If Nginx configuration changed, retire superseded includes and run `nginx -t` before reloading it. After validation, restore the intended site configuration and prior timer state.
 
+Upgrade query clients before enabling EdgeOne collection. Existing gzip archives remain in place. The collector creates the pending-batch index at startup and writes new segments as `.jsonl.zst`. Verify requests from both formats and pending batches. Older gzip-only clients require the matching pre-upgrade backup for rollback.
+
 ## 5. Migrate qcloud
 
-For a release that introduces Zstandard storage, run the two commands below on the collector host as the service user with the same lock the scheduled collectors use. These examples use default installation paths; substitute the configured application, runtime lock, and site configuration paths for your installation.
+For a qcloud storage migration, run the two commands below on the collector host as the service user with the same lock the scheduled collectors use. These examples use default installation paths; substitute the configured application, runtime lock, and site configuration paths for your installation.
 
 ```bash
 cd /opt/logneko

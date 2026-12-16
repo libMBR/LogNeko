@@ -6,6 +6,7 @@
 - Preview and migrate retained qcloud archives with `compact-qcloud`. See the [update guide](docs/update.md) for backup, verification, and rollback.
 - Scroll shortcuts display `Top` and `Bottom` with the first letters highlighted.
 - Log home screen: traffic totals still appear in the table; the status line no longer shows a traffic coverage notice.
+- Pack up to 2,048 EdgeOne batches across collections with Zstandard level 9. Pending and historical gzip files remain queryable. Install `zstandard` for collectors and readers before [upgrading](docs/update.md).
 
 ## 0.0.1
 - Initial

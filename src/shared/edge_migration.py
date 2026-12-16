@@ -10,7 +10,8 @@ from datetime import date, datetime
 from pathlib import Path
 
 from shared.domains import archive_domain
-from shared.layout import _Move, _relocate, _safe_archive, edge_segment_path
+from shared.layout import _Move, _edge_codec, _relocate, _safe_archive, edge_segment_path
+from shared.storage import MAX_LOG, _decompress_zstd, _zstd_bound
 
 
 @dataclass(frozen=True)
@@ -57,8 +58,6 @@ class _Group:
 
 
 def _members(db, segment, proofs):
-    from shared.archive import MAX_LOG
-
     members = {}
     for digest, receipt, count, unclassified in db.execute('''
         SELECT m.batch_hash,b.stored_day,p.records,p.unclassified
@@ -77,11 +76,13 @@ def _members(db, segment, proofs):
     return members
 
 
-def _groups(state, segment, members=None, *, materialize=False):
+def _groups(db, state, segment, members=None, *, materialize=False):
     from shared.archive import CST, _edge_archive_envelopes, _recount_raw
 
     day = date.fromisoformat(segment.day)
-    raw = _recount_raw(state, segment.path, segment.compressed, segment.digest, segment.size)
+    if segment.size is None or segment.compressed is None:
+        raise ValueError('Missing compressed archive size or SHA-256')
+    raw = _recount_raw(state, segment.path, segment.compressed, segment.digest, segment.size, db=db)
     if len(raw) != segment.raw_size or type(segment.records) is not int or not 0 < segment.records <= len(raw):
         raise ValueError('Invalid EdgeOne raw size or record count')
     groups, seen = {}, set()
@@ -117,28 +118,34 @@ def _groups(state, segment, members=None, *, materialize=False):
     return groups
 
 
-def _read_split_target(path, digest, *, sync=False):
-    from shared.archive import MAX_LOG, unpack
+def _compressed_limit(codec):
+    return _zstd_bound(MAX_LOG) if codec == 'zst' else MAX_LOG
 
+
+def _read_split_target(path, digest, *, sync=False):
+    from shared.archive import unpack
+
+    codec = _edge_codec(path.name)
+    decode = _decompress_zstd if codec == 'zst' else unpack
     with path.open('rb') as stream:
         size = os.fstat(stream.fileno()).st_size
-        if not 0 <= size <= MAX_LOG:
+        if not 0 <= size <= _compressed_limit(codec):
             raise ValueError('Compressed archive exceeds limit')
         data = stream.read(size + 1)
-        if len(data) != size or hashlib.sha256(unpack(data)).hexdigest() != digest:
+        if len(data) != size or hashlib.sha256(decode(data)).hexdigest() != digest:
             raise ValueError('Existing EdgeOne archive content mismatch')
         if sync:
             os.fsync(stream.fileno())
     return data
 
 
-def _split(db, state, segment, synced_dirs):
-    from shared.archive import MAX_LOG, _stage_edge_archive, fsync_dir
+def _split(db, state, segment, codec, compressor, synced_dirs):
+    from shared.archive import _stage_edge_archive, fsync_dir
 
     segments, members = [], []
-    for domain, group in _groups(state, segment, materialize=True).items():
+    for domain, group in _groups(db, state, segment, materialize=True).items():
         digest = group.digest.hexdigest()
-        path = edge_segment_path(domain, segment.day, segment.stored, digest).as_posix()
+        path = edge_segment_path(domain, segment.day, segment.stored, digest, codec=codec).as_posix()
         target, present = _safe_archive(state, path)
         if present:
             data = _read_split_target(target, digest, sync=True)
@@ -148,8 +155,9 @@ def _split(db, state, segment, synced_dirs):
                 fsync_dir(parent)
                 synced_dirs.add(parent)
         else:
-            data = gzip.compress(group.raw, compresslevel=6, mtime=0)
-            if len(data) > MAX_LOG:
+            data = (compressor.compress(group.raw) if codec == 'zst'
+                    else gzip.compress(group.raw, compresslevel=6, mtime=0))
+            if len(data) > _compressed_limit(codec):
                 raise ValueError('Compressed archive exceeds limit')
             data = _stage_edge_archive(db, state, path, data, digest)
         segments.append((segment.tag, digest, segment.day, segment.stored, path,
@@ -174,7 +182,7 @@ def migrate_edge_segments(db, state, *, dry_run=False):
     counts committed parent segments. Validation errors leave all files and rows
     unchanged. Packed original batch locators are handled by the layout migration.
     """
-    from shared.archive import HASH, _recount_raw, archive_gc
+    from shared.archive import HASH, _edge_compressor, _recount_raw, archive_gc
 
     state = Path(state).resolve()
     report = dict(files=0, source_files=0, target_files=0, bytes=0, moved=0, missing=0, errors=0,
@@ -195,26 +203,28 @@ def migrate_edge_segments(db, state, *, dry_run=False):
         current = segment.path
         try:
             path, present = _safe_archive(state, current)
-            expected_name = edge_segment_path('unclassified', segment.day, segment.stored, segment.digest).name
+            codec = _edge_codec(current)
+            expected_name = edge_segment_path('unclassified', segment.day, segment.stored, segment.digest,
+                                              codec=codec).name
             if not HASH.fullmatch(segment.digest) or path.name != expected_name:
                 raise ValueError('Invalid EdgeOne day archive name')
             if not present:
                 issue('missing', current, 'Missing indexed EdgeOne archive')
                 continue
-            groups = _groups(state, segment, _members(db, segment, proofs))
+            groups = _groups(db, state, segment, _members(db, segment, proofs))
             report['records'] += segment.records
             whole = len(groups) == 1
             planned = []
             for domain, group in groups.items():
                 digest = segment.digest if whole else group.digest.hexdigest()
-                current = edge_segment_path(domain, segment.day, segment.stored, digest).as_posix()
+                current = edge_segment_path(domain, segment.day, segment.stored, digest, codec=codec).as_posix()
                 target, target_exists = _safe_archive(state, current)
                 if whole:
                     encoding = (segment.compressed, segment.size)
                     if exact_targets.setdefault(current, encoding) != encoding:
                         raise ValueError('Conflicting compressed EdgeOne archives for one domain path')
                     if current != segment.path and target_exists:
-                        _recount_raw(state, current, segment.compressed, digest, segment.size)
+                        _recount_raw(state, current, segment.compressed, digest, segment.size, db=db)
                 elif target_exists and current not in verified_splits:
                     _read_split_target(target, digest)
                     verified_splits.add(current)
@@ -229,7 +239,7 @@ def migrate_edge_segments(db, state, *, dry_run=False):
                 if whole:
                     moves.append((segment, planned[0]))
                 else:
-                    splits.append(segment)
+                    splits.append((segment, codec))
         except (EOFError, OSError, OverflowError, RecursionError, TypeError, ValueError, zlib.error) as exc:
             issue('errors', current, exc)
 
@@ -257,8 +267,11 @@ def migrate_edge_segments(db, state, *, dry_run=False):
                                    target, target in existing), synced_dirs)
         existing.add(target)
         report['moved'] += 1
-    for segment in splits:
-        _split(db, state, segment, synced_dirs)
+    compressor = None
+    for segment, codec in splits:
+        if codec == 'zst' and compressor is None:
+            compressor = _edge_compressor()
+        _split(db, state, segment, codec, compressor, synced_dirs)
         report['moved'] += 1
     archive_gc(db, state)
     return report

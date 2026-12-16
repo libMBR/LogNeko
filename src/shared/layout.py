@@ -33,10 +33,20 @@ def raw_batch_path(source, tag, stored_day, digest):
     return Path('raw', _component(source), _component(tag), *day, f'{_component(digest)}.gz')
 
 
-def edge_segment_path(tag, event_day, stored_day, digest):
+def edge_segment_path(tag, event_day, stored_day, digest, *, codec='gz'):
+    if codec not in ('gz', 'zst'):
+        raise ValueError('Invalid EdgeOne archive codec')
     _date_parts(stored_day)
     return Path('raw', 'teo', _component(tag), 'daily', *_date_parts(event_day),
-                f'{stored_day}--{_component(digest)}.jsonl.gz')
+                f'{stored_day}--{_component(digest)}.jsonl.{codec}')
+
+
+def _edge_codec(relative):
+    if relative.endswith('.jsonl.zst'):
+        return 'zst'
+    if relative.endswith('.gz'):
+        return 'gz'
+    raise ValueError('Invalid EdgeOne archive extension')
 
 
 def unclassified_path(tag, stored_day, digest):
@@ -74,8 +84,16 @@ def _reparse_point(info):
     return getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 
-def _verify(path, size, compressed_hash, raw_hash):
-    with path.open('rb') as stream:
+def _verify(db, state, relative, size, compressed_hash, raw_hash, codec):
+    if codec == 'zst':
+        from shared.storage import read_archive
+
+        if size is None or compressed_hash is None:
+            raise ValueError('Missing compressed archive size or SHA-256')
+        read_archive(state, relative, raw_hash=raw_hash, compressed_hash=compressed_hash,
+                     compressed_size=size, db=db)
+        return
+    with (state / relative).open('rb') as stream:
         if (os.fstat(stream.fileno()).st_size != size
                 or hashlib.file_digest(stream, 'sha256').hexdigest() != compressed_hash):
             raise ValueError('Compressed archive size or SHA-256 mismatch')
@@ -173,10 +191,13 @@ def migrate_layout(db, state, *, dry_run=False, include_segments=True, include_q
             if source == 'qcloud' and is_packed(db, old):
                 read_archive(state, old, raw_hash=digest, db=db)
                 continue
-            parts = old.split('/') if isinstance(old, str) else []
+            _, present = _safe_archive(state, old)
+            parts = old.split('/')
+            codec = 'gz'
             if table == 'edge_segment':
                 index = parts[2] if len(parts) == 8 and parts[:2] == ['raw', 'teo'] else tag
-                target = edge_segment_path(index, event, stored, digest)
+                codec = _edge_codec(old)
+                target = edge_segment_path(index, event, stored, digest, codec=codec)
             elif source == 'qcloud' and len(parts) >= 5 and parts[:2] == ['raw', 'qcloud'] and parts[2].isascii() and parts[2].isdigit():
                 target = Path(old)
             elif packed:
@@ -184,7 +205,6 @@ def migrate_layout(db, state, *, dry_run=False, include_segments=True, include_q
             else:
                 target = raw_batch_path(source, tag, stored, digest)
             new = target.as_posix()
-            old_path, present = _safe_archive(state, old)
             if old != new:
                 sources.add(old)
                 targets.add(new)
@@ -193,11 +213,11 @@ def migrate_layout(db, state, *, dry_run=False, include_segments=True, include_q
                 continue
             if old == new:
                 continue
-            _verify(old_path, size, compressed, digest)
+            _verify(db, state, old, size, compressed, digest, codec)
             current = new
-            new_path, target_exists = _safe_archive(state, new)
+            _, target_exists = _safe_archive(state, new)
             if target_exists:
-                _verify(new_path, size, compressed, digest)
+                _verify(db, state, new, size, compressed, digest, codec)
             moves.append(_Move(table, source, tag, digest, old, new, target_exists))
             report['bytes'] += size
         except (OSError, EOFError, ValueError, zlib.error) as exc:

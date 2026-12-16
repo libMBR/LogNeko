@@ -7,6 +7,8 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
+import zstandard as zstd
+
 from shared.archive import database
 from shared.edge_migration import migrate_edge_segments
 
@@ -30,8 +32,8 @@ def record(host, identifier):
     return dict(RequestHost=host, RequestID=identifier, RequestTime=STAMP, vendor=['原样', False])
 
 
-def destination(domain, digest):
-    return f'raw/teo/{domain}/daily/2028/02/29/{RECEIPT}--{digest}.jsonl.gz'
+def destination(domain, digest, *, codec='gz'):
+    return f'raw/teo/{domain}/daily/2028/02/29/{RECEIPT}--{digest}.jsonl.{codec}'
 
 
 class EdgeSegmentMigration(unittest.TestCase):
@@ -63,11 +65,12 @@ class EdgeSegmentMigration(unittest.TestCase):
             self.db.execute('INSERT INTO edge_packed VALUES (?,?,?,?,?)', (tag, digest, count, unknown, RECEIPT))
         return digest
 
-    def segment(self, lines, members, *, source='teo', tag=FEED):
+    def segment(self, lines, members, *, source='teo', tag=FEED, codec='gz'):
         raw = b''.join(lines)
         digest = sha(raw)
-        data = gzip.compress(raw, mtime=83)
-        path = f'raw/{source}/{tag}/daily/{EVENT}/{RECEIPT}--{digest}.jsonl.gz'
+        data = (zstd.ZstdCompressor(write_checksum=True).compress(raw) if codec == 'zst'
+                else gzip.compress(raw, mtime=83))
+        path = f'raw/{source}/{tag}/daily/{EVENT}/{RECEIPT}--{digest}.jsonl.{codec}'
         with self.db:
             self.db.execute('INSERT INTO edge_segment VALUES (?,?,?,?,?,?,?,?,?)',
                             (tag, digest, EVENT, RECEIPT, path, sha(data), len(data), len(raw), len(lines)))
@@ -77,7 +80,8 @@ class EdgeSegmentMigration(unittest.TestCase):
 
     def snapshot(self):
         return (tuple(self.db.iterdump()),
-                {path.relative_to(self.state): path.read_bytes() for path in (self.state / 'raw').rglob('*.gz')})
+                {path.relative_to(self.state): path.read_bytes()
+                 for path in (self.state / 'raw').rglob('*') if path.is_file()})
 
     def test_split_keeps_exact_envelopes_membership_and_ingest_receipts(self):
         first, second = record('a.Example.org', 'first'), record('assets.example.co.uk', 'second')
@@ -143,6 +147,55 @@ class EdgeSegmentMigration(unittest.TestCase):
         self.assertEqual(list(self.db.execute('SELECT tag,hash,path,compressed_hash FROM edge_segment ORDER BY tag')),
                          [(tag, digest, path, sha(data)) for tag in (FEED, 'eo-overseas')])
         self.assertEqual(list(self.db.execute('SELECT * FROM edge_member ORDER BY tag')), memberships)
+
+    def test_identical_content_in_different_codecs_retains_each_encoding(self):
+        item = record('www.example.net', 'shared')
+        expected = []
+        for tag, codec in ((FEED, 'gz'), ('eo-overseas', 'zst')):
+            batch = self.batch(item, tag=tag)
+            _, digest, data = self.segment((envelope(batch, 0, item),), (batch,), tag=tag, codec=codec)
+            expected.append((tag, digest, destination('example.net', digest, codec=codec), sha(data), len(data)))
+        result = migrate_edge_segments(self.db, self.state)
+        self.assertEqual((result['moved'], result['target_files'], result['errors']), (2, 2, 0))
+        self.assertCountEqual(self.db.execute('SELECT tag,hash,path,compressed_hash,bytes FROM edge_segment'), expected)
+        for _, _, path, compressed, _ in expected:
+            self.assertEqual(sha((self.state / path).read_bytes()), compressed)
+
+    def test_zstd_split_verifies_staged_child_and_publishes_checksummed_frames(self):
+        first, second = record('a.example.org', 'first'), record('b.example.net', 'second')
+        batch = self.batch(first, second)
+        a, b = envelope(batch, 0, first, ending=b'\r\n'), envelope(batch, 1, second)
+        old, _, _ = self.segment((a, b), (batch,), codec='zst')
+        staged = destination('example.org', sha(a), codec='zst')
+        self.put(staged, gzip.compress(a, mtime=0))
+        before = self.snapshot()
+        result = migrate_edge_segments(self.db, self.state)
+        self.assertEqual((result['errors'], result['moved'], result['first_issue']['path']), (1, 0, staged))
+        self.assertEqual(self.snapshot(), before)
+
+        existing = zstd.ZstdCompressor(level=1, write_checksum=True).compress(a)
+        self.put(staged, existing)
+        before = self.snapshot()
+        plan = migrate_edge_segments(self.db, self.state, dry_run=True)
+        self.assertEqual((plan['split'], plan['target_files'], plan['errors']), (1, 2, 0))
+        self.assertEqual(self.snapshot(), before)
+        result = migrate_edge_segments(self.db, self.state)
+        self.assertEqual((result['moved'], result['split'], result['errors']), (1, 1, 0))
+        self.assertFalse((self.state / old).exists())
+        self.assertEqual((self.state / staged).read_bytes(), existing)
+        expected = []
+        for domain, raw in (('example.org', a), ('example.net', b)):
+            path = destination(domain, sha(raw), codec='zst')
+            data = (self.state / path).read_bytes()
+            params = zstd.get_frame_parameters(data)
+            self.assertTrue(params.has_checksum)
+            self.assertEqual(params.content_size, len(raw))
+            self.assertEqual(zstd.ZstdDecompressor().decompress(data), raw)
+            expected.append((FEED, sha(raw), EVENT, RECEIPT, path, sha(data), len(data), len(raw), 1))
+        self.assertCountEqual(self.db.execute('SELECT * FROM edge_segment'), expected)
+        self.assertCountEqual(self.db.execute('SELECT * FROM edge_member'), [(FEED, batch, sha(raw)) for raw in (a, b)])
+        result = migrate_edge_segments(self.db, self.state)
+        self.assertEqual((result['moved'], result['errors']), (0, 0))
 
     def test_bad_partition_blocks_all_writes(self):
         valid = record('a.example.org', 'first')

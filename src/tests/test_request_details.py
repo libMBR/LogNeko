@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import shared.archive as traffic
 from client.merge import MergedView
 from client.tui import archive_paths, load_request, raw_view, records, wrap_details
+from shared.storage import open_archive
 
 
 class RequestDetails(unittest.TestCase):
@@ -80,10 +81,10 @@ class RequestDetails(unittest.TestCase):
         dates = (day, day)
         packed, = archive_paths(db, dates, 'teo', tag)
         previous_packed, = archive_paths(db, (previous, previous), 'teo', tag)
-        self.assertTrue(packed.endswith('.jsonl.gz'))
+        self.assertTrue(packed.endswith('.jsonl.zst'))
         self.assertEqual(Path(packed).parent.parts[-3:], tuple(day.isoformat().split('-')))
         self.assertEqual(Path(previous_packed).parent.parts[-3:], tuple(previous.isoformat().split('-')))
-        with gzip.open(self.state / packed, 'rb') as stream:
+        with open_archive(self.state, packed) as stream:
             shown = [r for r in records(stream, 'teo', 'example.net', False, with_index=True,
                                         archive_path=packed) if r]
         self.assertEqual({r[4]: r[0].isoformat() for r in shown}, {
@@ -161,8 +162,8 @@ class RequestDetails(unittest.TestCase):
                 self.assertEqual({r['Source'] for r in opened.values()}, {'teo'})
                 self.assertEqual(opened['selected-edge']['Fields'], self.edge)
                 if migrated:
-                    self.assertTrue(opened['selected-edge']['Archive'].endswith('.jsonl.gz'))
-                    self.assertFalse(opened['pending-cache-hit']['Archive'].endswith('.jsonl.gz'))
+                    self.assertTrue(opened['selected-edge']['Archive'].endswith('.jsonl.zst'))
+                    self.assertTrue(opened['pending-cache-hit']['Archive'].endswith('.gz'))
                 errors = [r for r in view.details('example.net', True, with_reference=True) if r]
                 self.assertEqual(len(errors), 1)
                 self.assertEqual(load_request(self.state, errors[0][7])['Fields'], self.edge)

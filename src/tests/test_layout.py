@@ -9,6 +9,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import zstandard as zstd
+
 import shared.archive as traffic
 from shared.layout import edge_segment_path, migrate_layout, raw_batch_path, unclassified_path
 
@@ -56,13 +58,14 @@ class TrafficLayout(unittest.TestCase):
         self.put(old, data)
         return old, new, data
 
-    def segment(self, batch_hash, record):
+    def segment(self, batch_hash, record, *, codec='gz'):
         raw = json.dumps(dict(_archive='edgeone-day-v1', batch_hash=batch_hash, record_index=0,
                               record=record), separators=(',', ':'), ensure_ascii=False).encode() + b'\n'
         digest = sha(raw)
-        data = gzip.compress(raw, mtime=37)
-        old = Path('raw', 'teo', TAG, 'daily', EVENT_DAY, f'{RECEIPT_DAY}--{digest}.jsonl.gz')
-        new = edge_segment_path(TAG, EVENT_DAY, RECEIPT_DAY, digest)
+        data = (zstd.ZstdCompressor(write_checksum=True).compress(raw) if codec == 'zst'
+                else gzip.compress(raw, mtime=37))
+        old = Path('raw', 'teo', TAG, 'daily', EVENT_DAY, f'{RECEIPT_DAY}--{digest}.jsonl.{codec}')
+        new = edge_segment_path(TAG, EVENT_DAY, RECEIPT_DAY, digest, codec=codec)
         with self.db:
             self.db.execute('''INSERT INTO edge_segment VALUES (?,?,?,?,?,?,?,?,?)''',
                             (TAG, digest, EVENT_DAY, RECEIPT_DAY, old.as_posix(), sha(data), len(data), len(raw), 1))
@@ -92,6 +95,11 @@ class TrafficLayout(unittest.TestCase):
                          f'raw/nginx/edge/2028/03/01/{digest}.gz')
         self.assertEqual(edge_segment_path(TAG, EVENT_DAY, RECEIPT_DAY, digest).as_posix(),
                          f'raw/teo/{TAG}/daily/2028/02/29/{RECEIPT_DAY}--{digest}.jsonl.gz')
+        self.assertEqual(edge_segment_path(TAG, EVENT_DAY, RECEIPT_DAY, digest, codec='zst').as_posix(),
+                         f'raw/teo/{TAG}/daily/2028/02/29/{RECEIPT_DAY}--{digest}.jsonl.zst')
+        for codec in ('zstd', '.gz', 'zst/other', '', None):
+            with self.subTest(codec=codec), self.assertRaises(ValueError):
+                edge_segment_path(TAG, EVENT_DAY, RECEIPT_DAY, digest, codec=codec)
         self.assertEqual(unclassified_path(TAG, RECEIPT_DAY, digest).as_posix(),
                          f'raw/teo/unclassified/{TAG}/{digest}.gz')
         for invalid in ('2028-2-29', '20280229', '2028-W09-2', '2027-02-29', '2028-01-01T00:00:00',
@@ -107,6 +115,30 @@ class TrafficLayout(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(ValueError):
                     raw_batch_path('nginx', invalid, RECEIPT_DAY, digest)
+
+    def test_move_zstd_segment_verifies_both_hashes_and_preserves_encoding(self):
+        old, new, data = self.segment(sha(b'batch'), {'RequestID': 'kept'}, codec='zst')
+        other = zstd.ZstdCompressor(write_checksum=True).compress(b'other content')
+        for encoded, compressed in ((data, sha(other)), (other, sha(other)), (data[:-1], sha(data[:-1]))):
+            self.put(old, encoded)
+            with self.db:
+                self.db.execute('UPDATE edge_segment SET compressed_hash=?, bytes=?', (compressed, len(encoded)))
+            before = self.snapshot()
+            report = migrate_layout(self.db, self.state)
+            self.assertEqual((report['errors'], report['moved']), (1, 0))
+            self.assertEqual(self.snapshot(), before)
+
+        self.put(old, data)
+        with self.db:
+            self.db.execute('UPDATE edge_segment SET compressed_hash=?, bytes=?', (sha(data), len(data)))
+        metadata = self.archive_metadata()
+        report = migrate_layout(self.db, self.state)
+        self.assertEqual((report['errors'], report['moved'], report['bytes']), (0, 1, len(data)))
+        self.assertFalse((self.state / old).exists())
+        self.assertEqual((self.state / new).read_bytes(), data)
+        self.assertEqual(self.db.execute('SELECT path FROM edge_segment').fetchone(), (new.as_posix(),))
+        self.assertEqual(self.archive_metadata(), metadata)
+        self.assertEqual(migrate_layout(self.db, self.state)['moved'], 0)
 
     def test_move_mixed_layout_preserves_bytes_provenance_index_and_prune(self):
         origin = self.batch('nginx', 'edge', b'archived origin request\n')

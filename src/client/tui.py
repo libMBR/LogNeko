@@ -738,14 +738,12 @@ def load_request(state, reference):
             data = stream.read(MAX_LOG + 1)
             if len(data) > MAX_LOG:
                 raise ValueError('Archive exceeds the size limit')
-            for position, item in enumerate(edge_archive_objects(data, path)):
-                if position == index:
-                    if not isinstance(item, dict):
-                        raise ValueError('Selected record is unavailable or invalid')
-                    fields = item
-                    break
-            else:
-                raise ValueError('Selected record is no longer available')
+            try:
+                fields = next(edge_archive_objects(data, path, start=index))
+            except StopIteration:
+                raise ValueError('Selected record is no longer available') from None
+            if not isinstance(fields, dict):
+                raise ValueError('Selected record is unavailable or invalid')
         else:
             consumed = 0
             for position in range(index + 1):

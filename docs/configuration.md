@@ -57,6 +57,8 @@ Pass `--config local/config.toml` to an entry point for an explicit overlay. Set
 
 Logs use request dates in UTC+08:00. EdgeOne data lands under `raw/teo/<registrable-domain>/daily/YYYY/MM/DD`. The site setting `cdn.account_id` holds the numeric Tencent CDN account ID. Receipt dates determine retention.
 
+The collector groups up to 2,048 EdgeOne batches from the same feed and receipt day across collection runs. It writes Zstandard level 9 `.jsonl.zst` files by registrable domain and request day. The shared buffer targets 16 MiB of uncompressed data and keeps each record whole. Pending gzip batches are immediately queryable. The next collection or daily maintenance after midnight (UTC+8) packs the previous day’s remaining batches. Run `archive-teo` under the collector lock to pack partial groups immediately.
+
 Compacted qcloud raw text is stored as Zstandard frames under `raw/qcloud/<account-id>/<full-host>/YYYY/MM/DD`. `cdn.block_bytes` defaults to `4194304` and `cdn.zstd_level` to `9`. Each block contains data from a single receipt day. An unassigned host or date component is written as `_unassigned`. SQLite maps each original receipt and dated view to its byte spans for queries and recounts.
 
 ## Private material
