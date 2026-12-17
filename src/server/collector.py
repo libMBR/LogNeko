@@ -15,12 +15,14 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 
 from shared.archive import (MAX_LOG, archive_edgeone, backfill_rankings, database, fsync_dir, ingest, prune,
-                            recount_bytes, recount_errors, rename_sources, report, unpack)
+                            recount_bytes, recount_errors, rename_sources, report)
 from shared.config import configure, get_config
 from shared.edge_migration import migrate_edge_segments
+from shared.nginx_frames import compact_nginx
 from shared.qcloud_blocks import compact_qcloud
 from shared.qcloud_parts import init_qcloud_parts, migrate_qcloud
 from shared.layout import migrate_layout
@@ -35,23 +37,36 @@ def log_files(directory, known):
         if not ROTATED.fullmatch(path.name):
             continue
         try:
-            with path.open('rb') as stream:
-                original = os.fstat(stream.fileno())
-                if time.time() - original.st_mtime < get_config()['archive']['rotation_min_age_seconds']:
-                    continue
-                encoded = stream.read(MAX_LOG + 1)
-                current = os.fstat(stream.fileno())
-                if (current.st_size, current.st_mtime_ns) != (original.st_size, original.st_mtime_ns):
-                    continue
+            stream = path.open('rb')
         except FileNotFoundError:
             continue  # logrotate moved the entry after the directory scan
-        if len(encoded) > MAX_LOG:
-            raise ValueError(f'{path.name} exceeds limit')
-        packed = path.suffix == '.gz'
-        raw = unpack(encoded) if packed else encoded
-        digest = hashlib.sha256(raw).hexdigest()
-        if raw and digest not in known:
-            yield digest, encoded if packed else gzip.compress(raw, compresslevel=5, mtime=0)
+        with stream:
+            original = os.fstat(stream.fileno())
+            if time.time() - original.st_mtime < get_config()['archive']['rotation_min_age_seconds']:
+                continue
+            packed = path.suffix == '.gz'
+            if packed:
+                with gzip.GzipFile(fileobj=stream, mode='rb') as raw:
+                    digest = hashlib.file_digest(raw, 'sha256').hexdigest()
+                    size = raw.tell()
+            else:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                size = original.st_size
+            current = os.fstat(stream.fileno())
+            if not size or digest in known:
+                continue
+            if (current.st_size, current.st_mtime_ns) != (original.st_size, original.st_mtime_ns):
+                continue
+            stream.seek(0)
+            if packed:
+                yield digest, stream
+            else:
+                with tempfile.TemporaryFile() as encoded:
+                    with gzip.GzipFile(fileobj=encoded, mode='wb', compresslevel=5, mtime=0) as out:
+                        while chunk := stream.read(1024 * 1024):
+                            out.write(chunk)
+                    encoded.seek(0)
+                    yield digest, encoded
 
 
 def _receipt(names):
@@ -89,8 +104,12 @@ def export(state, logs, node):
     with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
         for name, data in files:
             item = tarfile.TarInfo(name)
-            item.size = len(data)
-            archive.addfile(item, io.BytesIO(data))
+            if mode == 'nginx':
+                item.size = os.fstat(data.fileno()).st_size
+                archive.addfile(item, data)
+            else:
+                item.size = len(data)
+                archive.addfile(item, io.BytesIO(data))
     if mode == 'edgeone-transfer':
         sys.stdout.buffer.flush()
         receipt = _receipt(names)
@@ -126,7 +145,7 @@ def _transfer(db, state, mode, node, command, request):
                 child.stdin.close()
             with tarfile.open(fileobj=child.stdout, mode='r|') as archive:
                 for item in archive:
-                    if not item.isfile() or not 0 < item.size <= MAX_LOG:
+                    if not item.isfile() or item.size <= 0 or (edge and item.size > MAX_LOG):
                         raise ValueError('invalid archive member size or type')
                     if mode == 'nginx' and item.name.endswith('.gz') and HASH.fullmatch(item.name[:-3]):
                         tag, digest = node, item.name[:-3]
@@ -134,7 +153,8 @@ def _transfer(db, state, mode, node, command, request):
                         tag, digest = match.groups()
                     else:
                         raise ValueError('invalid archive member name or window size')
-                    ingest(db, state, mode, tag, archive.extractfile(item).read(), digest)
+                    with archive.extractfile(item) as stream:
+                        ingest(db, state, mode, tag, stream.read() if edge else stream, digest)
                     if edge:
                         names.append(item.name)
             if edge:
@@ -239,6 +259,7 @@ def main():
     commands.add_parser('archive-teo')
     commands.add_parser('archive-daily')
     commands.add_parser('compact-qcloud').add_argument('--dry-run', action='store_true')
+    commands.add_parser('compact-nginx').add_argument('--dry-run', action='store_true')
     commands.add_parser('recount-errors').add_argument('--dry-run', action='store_true')
     commands.add_parser('recount-bytes').add_argument('--dry-run', action='store_true')
     commands.add_parser('layout-archives').add_argument('--dry-run', action='store_true')
@@ -259,11 +280,12 @@ def main():
         with closing(sqlite3.connect(f'{uri}?mode=rw', uri=True, timeout=60)) as db:
             print(json.dumps(rename_sources(db), sort_keys=True), flush=True)
         return
-    if args.command == 'layout-archives':
+    if args.command in ('layout-archives', 'compact-nginx'):
         uri = (args.state.resolve() / 'traffic.sqlite3').as_uri()
         mode = 'ro' if args.dry_run else 'rw'
         with closing(sqlite3.connect(f'{uri}?mode={mode}', uri=True, timeout=60)) as db:
-            result = migrate_layout(db, args.state, dry_run=args.dry_run)
+            migrate = compact_nginx if args.command == 'compact-nginx' else migrate_layout
+            result = migrate(db, args.state, dry_run=args.dry_run)
         print(json.dumps(result, sort_keys=True), flush=True)
         if result['missing'] or result['errors']:
             raise SystemExit(1)

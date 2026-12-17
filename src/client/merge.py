@@ -248,14 +248,16 @@ class MergedView:
                 items = edge_archive_objects(raw, path)
             else:
                 items = stream
-            consumed = 0
+            indexed = source == 'nginx' and hasattr(stream, 'seek_record')
+            remaining = MAX_LOG
             for index, item in enumerate(items):
                 if index % 256 == 0:
                     yield None
                 if isinstance(item, bytes):
-                    consumed += len(item)
-                    if consumed > MAX_LOG:
+                    if len(item) > remaining:
                         raise ValueError('Archive exceeds size limit')
+                    if not indexed:
+                        remaining -= len(item)
                 try:
                     event = _event(item, source, tag, digest, index, hosts,
                                    with_trace=with_trace, with_duration=with_duration,

@@ -57,6 +57,8 @@ LogNeko 读取 TOML 配置与 JSON 凭据文件。位于 `config/config.toml`。
 
 日志按 UTC+08:00 的请求日期归档。EdgeOne 数据存放在 `raw/teo/<registrable-domain>/daily/YYYY/MM/DD`。站点配置 `cdn.account_id` 保存腾讯云 CDN 数字账号 ID。接收日期决定保留期。
 
+每份 Nginx 轮转日志对应一个批次，按入库日存入 `raw/nginx/<节点>/YYYY/MM/DD/<sha256>.log.zst`。Zstandard 9 级压缩帧按完整行切分，目标大小为解压后 16 MiB。单行超过目标时独占一帧，上限为 128 MiB。SQLite 的 `nginx_frame` 表记录偏移量和行号，供读取器直接定位请求。批次哈希覆盖整份解压原文。
+
 采集器跨轮次累积同一投递标签、同一入库日的 EdgeOne 批次，每组最多 2,048 批。每组按可注册域名和请求日分别写入 Zstandard 9 级 `.jsonl.zst` 分片。共享缓冲区以解压后 16 MiB 为切分目标，保持单条记录完整。待合包的 gzip 批次入库后即可查询。北京时间零点后的下一轮采集或每日维护会合并前一天的剩余批次。需要立即合包时，在采集锁下运行 `archive-teo`。
 
 qcloud 原始文本压缩为 Zstandard 帧，存放于 `raw/qcloud/<account-id>/<full-host>/YYYY/MM/DD`。`cdn.block_bytes` 默认为 `4194304` 字节，`cdn.zstd_level` 默认为 `9`。每个数据块只包含同一接收日期的数据。主机或日期无法确定时，对应的路径分量为 `_unassigned`。SQLite 记录原批次和按日查询视图对应的字节范围，供查询和重算使用。

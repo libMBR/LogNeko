@@ -4,12 +4,16 @@ import gzip
 import hashlib
 import io
 import os
+import re
 import sqlite3
 import stat
 import zlib
+from bisect import bisect_right
 from collections import OrderedDict
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from functools import lru_cache
+from operator import attrgetter
 from pathlib import Path, PurePath
 from threading import Lock
 
@@ -36,6 +40,8 @@ def _savepoint(db, name):
 
 
 def init_storage(db):
+    from shared.nginx_frames import init_frames
+
     with _savepoint(db, 'logneko_storage_schema'):
         db.execute('''CREATE TABLE IF NOT EXISTS qcloud_ref (
             path TEXT PRIMARY KEY, raw_hash TEXT NOT NULL, raw_bytes INTEGER NOT NULL,
@@ -53,6 +59,7 @@ def init_storage(db):
             length INTEGER NOT NULL, PRIMARY KEY (ref_path, ordinal)
         ) WITHOUT ROWID''')
         db.execute('CREATE INDEX IF NOT EXISTS qcloud_span_block ON qcloud_span(block_path)')
+        init_frames(db)
 
 
 def _storage_present(db):
@@ -97,7 +104,7 @@ def _archive_index(state, db):
     try:
         if db is not None:
             with _savepoint(db, 'logneko_storage_read'):
-                yield db if _storage_present(db) else None
+                yield db
         else:
             path = _safe_path(state, 'traffic.sqlite3')
             if not path.exists():
@@ -105,9 +112,9 @@ def _archive_index(state, db):
                 return
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=60)) as reader:
                 reader.execute('BEGIN')
-                yield reader if _storage_present(reader) else None
+                yield reader
     except sqlite3.DatabaseError as exc:
-        raise ValueError('Cannot read Qcloud archive index') from exc
+        raise ValueError('Cannot read archive index') from exc
 
 
 def _zstd_bound(raw_size):
@@ -139,7 +146,7 @@ def _cache_frame(key, raw):
 def _decompress_zstd(data, expected_size=None):
     import zstandard as zstd
 
-    name = 'Qcloud Zstandard frame' if expected_size is not None else 'Zstandard archive'
+    name = 'Zstandard frame' if expected_size is not None else 'Zstandard archive'
     try:
         frame = zstd.get_frame_parameters(data)
         size = frame.content_size
@@ -178,7 +185,7 @@ def _read_block(state, relative, codec, compressed_hash, raw_hash, size, raw_siz
 
 
 def _ref(db, relative):
-    if db is not None:
+    if db is not None and _storage_present(db):
         return db.execute('SELECT raw_hash,raw_bytes FROM qcloud_ref WHERE path=?', (relative,)).fetchone()
     return None
 
@@ -214,6 +221,157 @@ def _read_packed(db, state, relative, expected, size):
     if hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError('Logical Qcloud archive SHA-256 mismatch')
     return raw
+
+
+@dataclass(frozen=True, slots=True)
+class _NginxFrame:
+    offset: int
+    size: int
+    raw_offset: int
+    raw_size: int
+    first_record: int
+    records: int
+    compressed_hash: str
+    raw_hash: str
+
+
+def _nginx_index(db, relative, file_size):
+    from shared.nginx_frames import FRAME_BYTES
+
+    frames = []
+    offset = raw_offset = first_record = 0
+    rows = db.execute('''SELECT ordinal,offset,bytes,raw_bytes,first_record,records,compressed_hash,raw_hash
+        FROM nginx_frame WHERE path=? ORDER BY ordinal''', (relative,)) if db is not None else ()
+    for ordinal, start, size, raw_size, first, records, compressed_hash, raw_hash in rows:
+        if (not all(isinstance(n, int) for n in (ordinal, start, size, raw_size, first, records))
+                or ordinal != len(frames) or start != offset or first != first_record
+                or not 0 < raw_size <= MAX_LOG or not 0 < size <= _zstd_bound(raw_size)
+                or not 0 < records <= raw_size or (raw_size > FRAME_BYTES and records != 1)
+                or not all(isinstance(h, str) and re.fullmatch('[0-9a-f]{64}', h)
+                           for h in (compressed_hash, raw_hash))):
+            raise ValueError('Invalid Nginx frame index')
+        frames.append(_NginxFrame(offset, size, raw_offset, raw_size, first, records, compressed_hash, raw_hash))
+        offset += size
+        raw_offset += raw_size
+        first_record += records
+    if offset != file_size:
+        raise ValueError('Nginx frame sizes do not match archive size')
+    return frames
+
+
+class _NginxRaw(io.RawIOBase):
+    """Keep only the current decoded frame. Each read stops at its boundary."""
+
+    def __init__(self, file, frames, digest, compressed):
+        self._file = file
+        self._frames = frames
+        self._digest = digest
+        self._compressed = compressed
+        self._size = frames[-1].raw_offset + frames[-1].raw_size if frames else 0
+        self._position = 0
+        self._ordinal = -1
+        self._data = None
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self._position
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_CUR:
+            offset += self._position
+        elif whence == os.SEEK_END:
+            offset += self._size
+        elif whence != os.SEEK_SET:
+            raise ValueError('Invalid archive seek origin')
+        if offset < 0:
+            raise ValueError('Negative archive offset')
+        self._position = offset
+        return offset
+
+    def _load(self, ordinal):
+        if ordinal == self._ordinal and self._data is not None:
+            return self._data
+        self._data = None
+        frame = self._frames[ordinal]
+        self._file.seek(frame.offset)
+        data = self._file.read(frame.size)
+        if len(data) != frame.size or hashlib.sha256(data).hexdigest() != frame.compressed_hash:
+            raise ValueError('Nginx frame compressed size or SHA-256 mismatch')
+        raw = _decompress_zstd(data, frame.raw_size)
+        if len(raw) != frame.raw_size or hashlib.sha256(raw).hexdigest() != frame.raw_hash:
+            raise ValueError('Nginx frame raw size or SHA-256 mismatch')
+        last = ordinal == len(self._frames) - 1
+        terminated = raw.endswith(b'\n')
+        if (not last and not terminated) or raw.count(b'\n') + (not terminated) != frame.records:
+            raise ValueError('Invalid Nginx frame record count or boundary')
+
+        # A scan from frame zero can also verify the rotation's content address.
+        if ordinal == 0:
+            self._scan = hashlib.sha256()
+        elif ordinal != self._ordinal + 1:
+            self._scan = None
+        if self._scan is not None:
+            self._scan.update(raw)
+            if last and self._scan.hexdigest() != self._digest:
+                raise ValueError('Nginx archive SHA-256 mismatch')
+        if self._compressed is not None:
+            self._compressed.update(data)
+        self._ordinal = ordinal
+        self._data = raw
+        return raw
+
+    def readinto(self, buffer):
+        if self._position >= self._size or not buffer:
+            return 0
+        ordinal = bisect_right(self._frames, self._position, key=attrgetter('raw_offset')) - 1
+        raw = self._load(ordinal)
+        start = self._position - self._frames[ordinal].raw_offset
+        count = min(len(buffer), len(raw) - start)
+        buffer[:count] = memoryview(raw)[start:start + count]
+        self._position += count
+        return count
+
+    def record_offset(self, index):
+        if not isinstance(index, int) or index < 0 or not self._frames:
+            raise ValueError('Invalid Nginx record index')
+        ordinal = bisect_right(self._frames, index, key=attrgetter('first_record')) - 1
+        frame = self._frames[ordinal]
+        if index >= frame.first_record + frame.records:
+            raise ValueError('Nginx record is no longer available')
+        raw = self._load(ordinal)
+        start = 0
+        for _ in range(index - frame.first_record):
+            start = raw.index(b'\n', start) + 1
+        return frame.raw_offset + start
+
+
+class _NginxReader(io.BufferedReader):
+    def seek_record(self, index):
+        """Position at a zero-based record and return its uncompressed byte offset."""
+        return self.seek(self.raw.record_offset(index))
+
+
+@contextmanager
+def _open_nginx(state, relative, db, raw_hash=None, compressed=None, compressed_size=None):
+    path = _safe_path(state, relative)
+    digest = path.name.removesuffix('.log.zst')
+    if not re.fullmatch('[0-9a-f]{64}', digest) or (raw_hash is not None and raw_hash != digest):
+        raise ValueError('Invalid Nginx archive SHA-256')
+    with path.open('rb') as file:
+        size = os.fstat(file.fileno()).st_size
+        if compressed_size is not None and (not isinstance(compressed_size, int) or size != compressed_size):
+            raise ValueError('Compressed archive size mismatch')
+        with _archive_index(state, db) as index:
+            frames = _nginx_index(index, relative, size)
+        if not frames and digest != hashlib.sha256(b'').hexdigest():
+            raise ValueError('Empty Nginx archive SHA-256 mismatch')
+        with _NginxReader(_NginxRaw(file, frames, digest, compressed)) as stream:
+            yield stream
 
 
 class _BoundedGzip(gzip.GzipFile):
@@ -295,7 +453,7 @@ def _read_gzip(state, relative, compressed_hash=None, compressed_size=None):
 
 
 def _resolve_archive(state, relative, db, packed, physical):
-    if relative.endswith('.jsonl.zst'):
+    if relative.endswith(('.jsonl.zst', '.log.zst')):
         return physical()
     with _archive_index(state, db) as index:
         if (ref := _ref(index, relative)) is not None:
@@ -322,6 +480,13 @@ def read_archive(state, relative, raw_hash=None, compressed_hash=None, compresse
         return _read_packed(index, state, relative, *ref)
 
     def physical():
+        if relative.endswith('.log.zst'):
+            compressed = hashlib.sha256() if compressed_hash is not None else None
+            with _open_nginx(state, relative, db, raw_hash, compressed, compressed_size) as stream:
+                raw = stream.read()
+            if compressed is not None and compressed.hexdigest() != compressed_hash:
+                raise ValueError('Compressed archive SHA-256 mismatch')
+            return raw
         read = _read_zstd if relative.endswith('.jsonl.zst') else _read_gzip
         raw = read(state, relative, compressed_hash, compressed_size)
         if raw_hash is not None and hashlib.sha256(raw).hexdigest() != raw_hash:
@@ -333,11 +498,13 @@ def read_archive(state, relative, raw_hash=None, compressed_hash=None, compresse
 
 @contextmanager
 def open_archive(state, relative, *, db=None):
-    """Yield a seekable binary stream, validating Zstandard frames before yielding."""
+    """Yield a seekable binary stream. Indexed Nginx frames are verified on demand."""
     state = Path(state).resolve()
     relative = _relative(relative)
 
     def physical():
+        if relative.endswith('.log.zst'):
+            return _open_nginx(state, relative, db)
         if relative.endswith('.jsonl.zst'):
             return io.BytesIO(_read_zstd(state, relative))
         return _open_legacy(state, relative)

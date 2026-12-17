@@ -7,6 +7,7 @@
 - Scroll shortcuts display `Top` and `Bottom` with the first letters highlighted.
 - Log home screen: traffic totals still appear in the table; the status line no longer shows a traffic coverage notice.
 - Pack up to 2,048 EdgeOne batches across collections with Zstandard level 9. Pending and historical gzip files remain queryable. Install `zstandard` for collectors and readers before [upgrading](docs/update.md).
+- Stream rotated Nginx logs into indexed Zstandard archives. Each rotation keeps its original SHA-256 and line order, including files larger than 128 MiB. See [upgrading](docs/update.md) for `compact-nginx`.
 
 ## 0.0.1
 - Initial

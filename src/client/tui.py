@@ -745,8 +745,13 @@ def load_request(state, reference):
             if not isinstance(fields, dict):
                 raise ValueError('Selected record is unavailable or invalid')
         else:
+            if source == 'nginx' and hasattr(stream, 'seek_record'):
+                stream.seek_record(index)
+                lines_to_read = 1
+            else:
+                lines_to_read = index + 1
             consumed = 0
-            for position in range(index + 1):
+            for _ in range(lines_to_read):
                 line = stream.readline(MAX_LOG - consumed + 1)
                 consumed += len(line)
                 if consumed > MAX_LOG:

@@ -228,7 +228,7 @@ def _request(source, tag, item, first, last):
 
 
 def _archive_records(state, source, digest, path, *, with_envelope=False):
-    """Yield parsed archive objects while enforcing the shared decompression cap."""
+    """Verify the content digest and bound indexed Nginx reads per record."""
     if source == 'teo':
         if traffic.EDGE_DAY_NAME.fullmatch(Path(path).name):
             content_hash = hashlib.sha256()
@@ -258,15 +258,14 @@ def _archive_records(state, source, digest, path, *, with_envelope=False):
         return
 
     content_hash = hashlib.sha256()
-    total = 0
     with open_archive(state, path) as stream:
-        while True:
-            line = stream.readline(traffic.MAX_LOG - total + 1)
-            if not line:
-                break
-            total += len(line)
-            if total > traffic.MAX_LOG:
+        indexed = source == 'nginx' and hasattr(stream, 'seek_record')
+        remaining = traffic.MAX_LOG
+        while line := stream.readline(remaining + 1):
+            if len(line) > remaining:
                 raise ValueError('Archive exceeds the size limit')
+            if not indexed:
+                remaining -= len(line)
             content_hash.update(line)
             yield line
     if content_hash.hexdigest() != digest:

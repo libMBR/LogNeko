@@ -8,7 +8,7 @@
 
 ## 2. 预检
 
-在采集服务和查询命令使用的 Python 环境中安装 [requirements.txt](../../requirements.txt) 列出的依赖，确认两端均能导入 EdgeOne 和 qcloud 使用的 `zstandard`。把已部署的站点 TOML 复制到私有的 `local/config.toml`，与目标版本的默认值比较，再按[部署指南](deployment.md)使用 `--config local/config.toml --dry-run` 预览所选角色的安装计划。
+在采集服务和查询命令使用的 Python 环境中安装 [requirements.txt](../../requirements.txt) 列出的依赖，确认两端均能导入 Nginx、EdgeOne 和 qcloud 使用的 `zstandard`。把已部署的站点 TOML 复制到私有的 `local/config.toml`，与目标版本的默认值比较，再按[部署指南](deployment.md)使用 `--config local/config.toml --dry-run` 预览所选角色的安装计划。
 
 ## 3. 暂停写入并备份
 
@@ -19,6 +19,17 @@
 按[部署指南](deployment.md)安装所选角色。安装器可启用并启动 `deployment.roles.<collector-node>.enable_units` 中配置的单元。要让定时器保持停止直到验收完成，请在临时站点配置里为实际采集节点的角色表设置 `enable_units = []`。核对安装路径和文件所有权，然后重新加载 systemd。如果 Nginx 配置有变更，移除被替代的 include，执行 `nginx -t`，再重新加载 Nginx。验收后恢复预期的站点配置及原有定时器状态。
 
 先升级查询客户端，再启用 EdgeOne 采集。历史 gzip 归档保留原位。采集器启动时建立待合包索引，新分片写为 `.jsonl.zst`。请验证两种分片及待合包批次的请求均可查询。回滚到仅支持 gzip 的版本时，请恢复升级前配套的数据备份。
+
+### Nginx 轮转日志
+
+先升级读取器，再升级采集器及所有 Nginx 导出端。导出端通过 SSH 流式传输 gzip，采集器将新日志存为带索引的 Zstandard 文件。历史 gzip 仍可读取。转换历史文件前，请同时备份数据库和归档，再以采集账号持锁运行预览。
+
+```bash
+cd /opt/logneko
+flock /run/logneko/collect.lock python3 -m server.collector --config /etc/logneko/config.toml compact-nginx --dry-run
+```
+
+确认 `missing` 和 `errors` 均为零，并按 `bytes` 预留空间，另计文件系统分配和 SQLite 日志。去掉 `--dry-run` 运行同一命令。迁移会先校验各帧，再提交路径和索引变更，最后清理旧 gzip。重新预览，确认待迁移的 `batches` 为零，再打开一条历史请求。回滚时使用第 3 步同一备份点的数据库和原始归档。
 
 ## 5. 迁移 qcloud
 

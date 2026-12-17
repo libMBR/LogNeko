@@ -153,6 +153,8 @@ def _relocate(db, state, move, synced_dirs):
         if move.table == 'batch':
             db.execute('UPDATE batch SET path=? WHERE source=? AND tag=? AND hash=?',
                        (move.new, move.source, move.tag, move.digest))
+            if move.source == 'nginx' and move.old.endswith('.log.zst'):
+                db.execute('UPDATE nginx_frame SET path=? WHERE path=?', (move.new, move.old))
         else:
             db.execute('UPDATE edge_segment SET path=? WHERE tag=? AND hash=?',
                        (move.new, move.tag, move.digest))
@@ -198,6 +200,11 @@ def migrate_layout(db, state, *, dry_run=False, include_segments=True, include_q
                 index = parts[2] if len(parts) == 8 and parts[:2] == ['raw', 'teo'] else tag
                 codec = _edge_codec(old)
                 target = edge_segment_path(index, event, stored, digest, codec=codec)
+            elif source == 'nginx' and old.endswith('.log.zst'):
+                from shared.nginx_frames import rotation_path, verified_rotation
+
+                target = Path(rotation_path(tag, stored, digest))
+                codec = 'nginx'
             elif source == 'qcloud' and len(parts) >= 5 and parts[:2] == ['raw', 'qcloud'] and parts[2].isascii() and parts[2].isdigit():
                 target = Path(old)
             elif packed:
@@ -213,11 +220,21 @@ def migrate_layout(db, state, *, dry_run=False, include_segments=True, include_q
                 continue
             if old == new:
                 continue
-            _verify(db, state, old, size, compressed, digest, codec)
+            if codec == 'nginx':
+                with verified_rotation(db, state, old, digest, compressed, size) as lines:
+                    for _ in lines:
+                        pass
+            else:
+                _verify(db, state, old, size, compressed, digest, codec)
             current = new
-            _, target_exists = _safe_archive(state, new)
+            target_path, target_exists = _safe_archive(state, new)
             if target_exists:
-                _verify(db, state, new, size, compressed, digest, codec)
+                if codec == 'nginx':
+                    with target_path.open('rb') as stream:
+                        if hashlib.file_digest(stream, 'sha256').hexdigest() != compressed:
+                            raise ValueError('Nginx destination SHA-256 mismatch')
+                else:
+                    _verify(db, state, new, size, compressed, digest, codec)
             moves.append(_Move(table, source, tag, digest, old, new, target_exists))
             report['bytes'] += size
         except (OSError, EOFError, ValueError, zlib.error) as exc:

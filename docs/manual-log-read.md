@@ -128,3 +128,5 @@ sqlite3 -readonly "$DB" "SELECT stored_day, tag, path FROM batch WHERE source='n
 ```
 
 The output is, in order, the ingestion date, the node label, and the relative path.
+
+Pass the relative path to `shared.storage.open_archive(state, path)` and iterate over the stream for gzip or indexed Zstandard logs. For `.log.zst`, call `stream.seek_record(index)` before `stream.readline()` to read a specific line. Indexes start at zero and include blank and unparsed lines. Keep `traffic.sqlite3` with the archive so the reader can find frame boundaries.

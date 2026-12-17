@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import shared.archive as traffic
+from shared.storage import open_archive
 from client.tui import records
 
 
@@ -68,7 +69,7 @@ class NginxLogs(unittest.TestCase):
                     [(3, 911, 1, 2, 2, 3, 600, 1511, 2)])
                 path, count, failed = db.execute('SELECT path,rows,invalid FROM batch').fetchone()
                 self.assertEqual((count, failed), (3, 1))
-                with gzip.open(state / path, 'rb') as stream:
+                with open_archive(state, path, db=db) as stream:
                     self.assertEqual(stream.read(), raw)
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM edge_seen').fetchone()[0], 0)
             finally:

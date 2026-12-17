@@ -12,6 +12,7 @@ import sqlite3
 import tempfile
 import zlib
 from collections import defaultdict, deque
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
@@ -19,9 +20,10 @@ from pathlib import Path
 from shared.config import get_config
 from shared.domains import archive_domain
 from shared.layout import edge_segment_path, raw_batch_path, unclassified_path
+from shared.nginx_frames import pack_rotation, rotation_path, verified_rotation
 from shared.qcloud_blocks import prune_storage
 from shared.qcloud_parts import init_qcloud_parts, partition_qcloud
-from shared.storage import MAX_LOG, init_storage, is_packed, read_archive
+from shared.storage import MAX_LOG, init_storage, is_packed, open_archive, read_archive
 CST = timezone(timedelta(hours=8))
 
 
@@ -220,7 +222,8 @@ def as_monitor(ua):
 
 
 def nginx_rows(raw, *, with_errors=False, with_size=False, with_record=False):
-    for line in io.BytesIO(raw):
+    lines = io.BytesIO(raw) if isinstance(raw, bytes) else raw
+    for line in lines:
         parsed = _nginx_record(line, with_time=True, with_rank=with_record)
         if parsed is not None:
             row, stamp = parsed
@@ -483,18 +486,35 @@ def _event_bucket(stamp, host, size, status, receipt):
 def ingest(db, state, source, tag, data, expected=None, *, account_id=None):
     from shared.rollup import rank_labels, record_rollup
 
-    raw = unpack(data)
-    digest = hashlib.sha256(raw).hexdigest()
-    if expected is not None and digest != expected:
-        raise ValueError(f'{source}/{tag} SHA-256 mismatch')
-    db.execute('BEGIN IMMEDIATE')
-    with db:
-        if db.execute('SELECT 1 FROM batch WHERE source=? AND tag=? AND hash=?', (source, tag, digest)).fetchone():
+    with ExitStack() as resources:
+        rotation = None
+        if source == 'nginx':
+            staged = resources.enter_context(tempfile.NamedTemporaryFile(dir=state))
+            rotation = pack_rotation(io.BytesIO(data) if isinstance(data, bytes) else data, staged)
+            digest = rotation.digest
+        else:
+            raw = unpack(data)
+            digest = hashlib.sha256(raw).hexdigest()
+        if expected is not None and digest != expected:
+            raise ValueError(f'{source}/{tag} SHA-256 mismatch')
+        if rotation is not None and db.execute(
+                "SELECT 1 FROM batch WHERE source='nginx' AND tag=? AND hash=?", (tag, digest)).fetchone():
             return False
         today = datetime.now(CST).date()
         stored = today.isoformat()
+        if rotation is not None:
+            path = rotation_path(tag, stored, digest)
+            rotation.publish(db, state, path)
+        db.execute('BEGIN IMMEDIATE')
+        resources.enter_context(db)
+        if rotation is None and db.execute('SELECT 1 FROM batch WHERE source=? AND tag=? AND hash=?',
+                                           (source, tag, digest)).fetchone():
+            return False
         parts = []
-        if source == 'qcloud':
+        if rotation is not None:
+            rotation.index(db, path)
+            raw = resources.enter_context(open_archive(state, path, db=db))
+        elif source == 'qcloud':
             account_id = get_config()['cdn']['account_id'] if account_id is None else account_id
             path, parts, data = partition_qcloud(state, account_id, digest, raw, data, tag=tag)
         else:
@@ -537,7 +557,11 @@ def ingest(db, state, source, tag, data, expected=None, *, account_id=None):
                                  for (day, host), counts in totals.items()))
         if written.rowcount != len(totals):
             raise ValueError(_DAILY_BYTE_OVERFLOW)
-        save(state / path, data)
+        if rotation is not None:
+            compressed_hash, size = rotation.compressed_hash, rotation.size
+        else:
+            save(state / path, data)
+            compressed_hash, size = hashlib.sha256(data).hexdigest(), len(data)
         for _, relative, packed in parts:
             if relative != path:
                 save(state / relative, packed)
@@ -546,9 +570,9 @@ def ingest(db, state, source, tag, data, expected=None, *, account_id=None):
                         for day, relative, packed in parts))
         db.execute('''INSERT INTO batch (source,tag,hash,stored_day,path,compressed_hash,bytes,rows,invalid)
                       VALUES (?,?,?,?,?,?,?,?,?)''',
-                   (source, tag, digest, stored, path, hashlib.sha256(data).hexdigest(), len(data), count, invalid))
+                   (source, tag, digest, stored, path, compressed_hash, size, count, invalid))
         db.execute('INSERT INTO byte_accounted (source,tag,hash) VALUES (?,?,?)', (source, tag, digest))
-    print(f'{source}/{tag}: {count} records, {invalid} unparsed, {len(data)} compressed bytes', flush=True)
+    print(f'{source}/{tag}: {count} records, {invalid} unparsed, {size} compressed bytes', flush=True)
     return True
 
 
@@ -560,16 +584,28 @@ def _recount_raw(state, path, compressed_hash, raw_hash, size, *, db=None):
         raise ValueError(f'Cannot recount archive {path}: {exc}') from exc
 
 
+def _recount_rows(db, state, source, path, compressed, digest, size, **options):
+    if source == 'nginx' and path.endswith('.log.zst'):
+        try:
+            with verified_rotation(db, state, path, digest, compressed, size) as lines:
+                yield from nginx_rows(lines, **options)
+        except (OSError, EOFError, ValueError) as exc:
+            raise ValueError(f'Cannot recount archive {path}: {exc}') from exc
+    else:
+        raw = _recount_raw(state, path, compressed, digest, size, db=db)
+        parser = nginx_rows if source == 'nginx' else cdn_rows
+        yield from parser(raw, **options)
+
+
 def _recount_batch_rows(db, state, observe, stats, pending=None, *, record_labels=None):
     batches = db.execute('''SELECT source,tag,hash,stored_day,path,compressed_hash,bytes,rows,invalid
         FROM batch WHERE source IN ('nginx','qcloud') AND path IS NOT NULL''')
     for source, tag, digest, stored, path, compressed, size, accepted, rejected in batches:
         receipt = datetime.fromisoformat(stored).date()
-        raw = _recount_raw(state, path, compressed, digest, size, db=db)
-        parser = nginx_rows if source == 'nginx' else cdn_rows
         valid = invalid = 0
         with_size = source == 'nginx' and pending is not None and (source, tag, digest) in pending
-        for row in parser(raw, with_errors=True, with_size=with_size, with_record=record_labels is not None):
+        for row in _recount_rows(db, state, source, path, compressed, digest, size, with_errors=True,
+                                 with_size=with_size, with_record=record_labels is not None):
             key = _event_bucket(*row[:4], receipt) if row is not None else None
             if key is None:
                 invalid += 1
@@ -580,7 +616,6 @@ def _recount_batch_rows(db, state, observe, stats, pending=None, *, record_label
             if record_labels is not None:
                 record_labels((day, source, tag, host), row[-1], row)
             valid += 1
-        del raw
         if valid != accepted or invalid != rejected:
             raise ValueError(f'{source}/{tag} recount does not match the retained batch receipt: {path}')
         stats[source]['batches'] += 1
@@ -1176,6 +1211,8 @@ def prune(db, state):
     with db:
         for source, tag, digest, relative in db.execute('SELECT source,tag,hash,path FROM batch WHERE stored_day<? AND path IS NOT NULL', (cutoff,)).fetchall():
             db.execute('INSERT OR IGNORE INTO archive_gc VALUES (?)', (relative,))
+            if source == 'nginx' and relative.endswith('.log.zst'):
+                db.execute('DELETE FROM nginx_frame WHERE path=?', (relative,))
             if source == 'qcloud':
                 db.execute('''INSERT OR IGNORE INTO archive_gc SELECT path FROM qcloud_part
                               WHERE tag=? AND batch_hash=?''', (tag, digest))

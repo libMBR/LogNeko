@@ -128,3 +128,5 @@ sqlite3 -readonly "$DB" "SELECT stored_day, tag, path FROM batch WHERE source='n
 ```
 
 输出依次为入库日、节点标签、相对路径。
+
+将相对路径传给 `shared.storage.open_archive(state, path)`，逐行读取 gzip 或带索引的 Zstandard 日志。对于 `.log.zst`，先调用 `stream.seek_record(index)` 定位，再用 `stream.readline()` 读取。行号从零开始，包含空行和解析失败的行。归档和 `traffic.sqlite3` 需配套保存，读取器通过数据库定位各帧。

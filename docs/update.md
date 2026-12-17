@@ -8,7 +8,7 @@ Choose the approved release or commit. Review its [changelog](../CHANGELOG.md) f
 
 ## 2. Preflight
 
-Install [requirements.txt](../requirements.txt) in the collector and query environments. Verify that both can import `zstandard` for EdgeOne and qcloud. Copy the deployed site TOML to the private `local/config.toml`, compare it with the target defaults, and preview the selected roles with `--config local/config.toml --dry-run` as described in the [deployment guide](deployment.md).
+Install [requirements.txt](../requirements.txt) in the collector and query environments. Verify that both can import `zstandard` for Nginx, EdgeOne and qcloud. Copy the deployed site TOML to the private `local/config.toml`, compare it with the target defaults, and preview the selected roles with `--config local/config.toml --dry-run` as described in the [deployment guide](deployment.md).
 
 ## 3. Pause writes and back up
 
@@ -19,6 +19,17 @@ Record which timers are enabled and active. Stop the archive timers, wait for ru
 Install the selected roles using the commands in the [deployment guide](deployment.md). The installer can enable and start units from `deployment.roles.<collector-node>.enable_units`. To keep timers stopped until acceptance, set `enable_units = []` in the actual collector node’s role table in the temporary site overlay. Verify the installed paths and file ownership, then reload systemd. If Nginx configuration changed, retire superseded includes and run `nginx -t` before reloading it. After validation, restore the intended site configuration and prior timer state.
 
 Upgrade query clients before enabling EdgeOne collection. Existing gzip archives remain in place. The collector creates the pending-batch index at startup and writes new segments as `.jsonl.zst`. Verify requests from both formats and pending batches. Older gzip-only clients require the matching pre-upgrade backup for rollback.
+
+### Nginx rotations
+
+Upgrade readers first, then the collector and all Nginx exporters. The exporters stream gzip over SSH. New rotations use indexed Zstandard on the collector. Readers also support retained gzip files. To convert those files, run the preview as the collector user under the collector lock after backing up the database and archives together.
+
+```bash
+cd /opt/logneko
+flock /run/logneko/collect.lock python3 -m server.collector --config /etc/logneko/config.toml compact-nginx --dry-run
+```
+
+Check that `missing` and `errors` are zero. Reserve at least the reported `bytes` plus space for file allocation and the SQLite journal. Run the same command with `--dry-run` removed. The migration verifies the frames before committing the path and index changes, then retires the old gzip files. Repeat the preview to confirm zero remaining `batches`, and open a historical request. Use the matching database and raw files from step 3 for rollback.
 
 ## 5. Migrate qcloud
 
